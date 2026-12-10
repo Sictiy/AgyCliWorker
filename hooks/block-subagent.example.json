@@ -1,0 +1,17 @@
+{
+  "block-builtin-subagent": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"console.log(JSON.stringify({decision:'deny',reason:'\\u5185\\u7f6e Subagent \\u5df2\\u7981\\u7528\\u3002\\u8bf7\\u6539\\u7528 MCP \\u5de5\\u5177 delegate_to_cli \\u5c06\\u6267\\u884c\\u4efb\\u52a1\\u59d4\\u6d3e\\u7ed9\\u672c\\u5730 agy CLI\\u3002'}))\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

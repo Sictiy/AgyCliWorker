@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+mcp-server/node_modules/
+
+# Runtime & temporary artifacts
+.agents/
+*.log
+*.log.*
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
+
+# Sensitive local config & secret files (keep config/*.example.json)
+.env
+.env.*
+!.env.example
+worker-env.json
+byok-settings.json
+*.key
+*.pem
+*.secret

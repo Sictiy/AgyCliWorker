@@ -1,0 +1,39 @@
+{
+  "mcpServers": {
+    "worker": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/mcp-server/dist/index.mjs"
+      ],
+      "timeoutSeconds": 600,
+      "env": {
+        "AGY_WORKER_API_KEY": "${AGY_WORKER_API_KEY}",
+        "AGY_WORKER_BASE_URL": "${AGY_WORKER_BASE_URL}",
+        "AGY_WORKER_DEFAULT_MODEL": "${AGY_WORKER_DEFAULT_MODEL}",
+        "AGY_WORKER_DEFAULT_EFFORT": "${AGY_WORKER_DEFAULT_EFFORT}"
+      },
+      "variables": [
+        {
+          "name": "AGY_WORKER_API_KEY",
+          "title": "API Key",
+          "description": "第三方 Gemini 兼容 API 的密钥（仅注入给 agy 子进程，不写入系统环境变量，不影响桌面端订阅登录）。"
+        },
+        {
+          "name": "AGY_WORKER_BASE_URL",
+          "title": "Base URL",
+          "description": "第三方 Gemini 兼容 API 的端点地址（例如 https://your-gemini-compatible-endpoint）。"
+        },
+        {
+          "name": "AGY_WORKER_DEFAULT_MODEL",
+          "title": "默认模型",
+          "description": "默认使用的模型名称（如 gemini-3.1-pro）；填 default 或留空则使用 agy CLI 自身默认模型。"
+        },
+        {
+          "name": "AGY_WORKER_DEFAULT_EFFORT",
+          "title": "默认推理等级",
+          "description": "默认推理等级，可选 low / medium / high / xhigh / max；填 default 或留空则使用 agy CLI 默认推理等级。"
+        }
+      ]
+    }
+  }
+}

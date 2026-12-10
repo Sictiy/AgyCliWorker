@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-cli-worker",
+  "displayName": "AGY CLI Worker",
+  "version": "0.1.0",
+  "description": "Delegate coding, refactoring, and unit testing subtasks to local agy CLI in isolated BYOK mode.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "规划实现方案并将编码与单测任务委派给本地 agy CLI 执行",
+    "把当前工作区的重构任务交由 agy CLI 落地并验收 git diff",
+    "终止当前正在运行的 agy CLI 子任务"
+  ]
+}

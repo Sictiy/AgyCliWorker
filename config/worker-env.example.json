@@ -1,0 +1,11 @@
+{
+  "agyBin": "agy",
+  "settingsPath": "%USERPROFILE%\\.gemini\\antigravity-cli\\byok-settings.json",
+  "apiKey": "sk-your-third-party-key",
+  "baseUrl": "https://your-gemini-compatible-endpoint",
+  "defaultModel": "",
+  "defaultEffort": "",
+  "defaultTimeoutMs": 300000,
+  "autoApprovePermissions": true,
+  "extraArgs": []
+}
