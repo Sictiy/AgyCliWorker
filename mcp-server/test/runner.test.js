@@ -17,6 +17,7 @@ import {
   abortCliTask,
   buildCliArgs,
   getActiveTaskIds,
+  getCliTaskStatus,
   parseStreamLine,
   runCliTask,
 } from "../src/runner.js";
@@ -520,7 +521,7 @@ test("MCP server stdio integration: lists tools, runs delegate_to_cli, emits log
     await client.connect(transport);
     const listed = await client.listTools();
     const names = listed.tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ["abort_cli_task", "delegate_to_cli"]);
+    assert.deepEqual(names, ["abort_cli_task", "delegate_to_cli", "get_cli_task_status"]);
 
     const callResult = await client.callTool({
       name: "delegate_to_cli",
@@ -721,6 +722,290 @@ test("runner.js: routes effort priority (explicit effort > defaultEffort > omitt
     const explicitArgs = JSON.parse(resExplicit.summary);
     assert.equal(explicitArgs[explicitArgs.indexOf(CLI_FLAGS.effort) + 1], "xhigh");
   } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("runner.js: chunked wait_ms returns running snapshot and getCliTaskStatus resumes and caches completed result", async () => {
+  const tempDir = makeTempDir("agy-chunked-");
+  try {
+    const mockSlow = writeMockScript(
+      tempDir,
+      "mock-slow.mjs",
+      `
+      console.log(JSON.stringify({ event: "init", conversation_id: "conv_slow_1", init: { model: "m-slow" } }));
+      console.log(JSON.stringify({ event: "step_update", step_update: { tool_name: "read_file", state: "ACTIVE" } }));
+      setTimeout(() => {
+        console.log(JSON.stringify({
+          event: "result",
+          result: { conversation_id: "conv_slow_1", status: "SUCCESS", response: "Slow task completed cleanly" }
+        }));
+      }, 1100);
+      `
+    );
+
+    const first = await runCliTask({
+      task: "slow task",
+      workdir: tempDir,
+      waitMs: 250,
+      timeoutMs: 10000,
+      config: makeBaseConfig(mockSlow),
+    });
+
+    assert.equal(first.status, "running");
+    assert.ok(first.task_id);
+    assert.equal(first.session_id, "conv_slow_1");
+    assert.equal(Array.isArray(first.recent_events), true);
+    assert.equal(first.recent_events.some((e) => e.includes("[TOOL: read_file]")), true);
+
+    const finalRes = await getCliTaskStatus({ taskId: first.task_id, waitMs: 5000 });
+    assert.equal(finalRes.status, "success");
+    assert.equal(finalRes.task_id, first.task_id);
+    assert.equal(finalRes.session_id, "conv_slow_1");
+    assert.equal(finalRes.summary, "Slow task completed cleanly");
+    assert.equal(getActiveTaskIds().length, 0);
+
+    // Calling getCliTaskStatus again returns the cached completed result.
+    const cachedRes = await getCliTaskStatus({ taskId: first.task_id, waitMs: 100 });
+    assert.equal(cachedRes.status, "success");
+    assert.equal(cachedRes.summary, "Slow task completed cleanly");
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Bundled dist/index.mjs MCP stdio integration: wait_ms polling via get_cli_task_status completes long task", async () => {
+  assert.equal(fs.existsSync(DIST_ENTRY), true, "dist/index.mjs must exist before running tests (run npm run build)");
+  const tempDir = makeTempDir("agy-dist-poll-");
+  const pluginDataDir = path.join(tempDir, "plugin-data");
+  const mockSlow = writeMockScript(
+    tempDir,
+    "mock-dist-slow.mjs",
+    `
+    console.log(JSON.stringify({ event: "init", conversation_id: "conv_dist_poll", init: { model: "m-poll" } }));
+    setTimeout(() => {
+      console.log(JSON.stringify({
+        event: "result",
+        result: { conversation_id: "conv_dist_poll", status: "SUCCESS", response: "Polled dist task done" }
+      }));
+    }, 900);
+    `
+  );
+
+  const client = new Client({ name: "dist-poll-client", version: "1.0.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [DIST_ENTRY],
+    env: {
+      ...process.env,
+      PLUGIN_DATA: pluginDataDir,
+      AGY_WORKER_API_KEY: "sk-dist-poll-secret",
+      AGY_WORKER_BASE_URL: "https://dist-poll.local",
+      AGY_WORKER_BIN: mockSlow,
+    },
+    stderr: "pipe",
+  });
+
+  try {
+    await client.connect(transport);
+    const listed = await client.listTools();
+    assert.deepEqual(
+      listed.tools.map((t) => t.name).sort(),
+      ["abort_cli_task", "delegate_to_cli", "get_cli_task_status"]
+    );
+
+    const startRes = await client.callTool({
+      name: "delegate_to_cli",
+      arguments: {
+        task: "long running dist task",
+        workdir: tempDir,
+        wait_ms: 250,
+      },
+    });
+    const startPayload = JSON.parse(startRes.content[0].text);
+    assert.equal(startPayload.status, "running");
+    assert.ok(startPayload.task_id);
+
+    const pollRes = await client.callTool({
+      name: "get_cli_task_status",
+      arguments: {
+        task_id: startPayload.task_id,
+        wait_ms: 5000,
+      },
+    });
+    const pollPayload = JSON.parse(pollRes.content[0].text);
+    assert.equal(pollPayload.status, "success");
+    assert.equal(pollPayload.session_id, "conv_dist_poll");
+    assert.equal(pollPayload.summary, "Polled dist task done");
+  } finally {
+    await client.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("config.js: supports magpie shortcut, explicit settings path, default fallback, and none without requiring apiKey/baseUrl in custom mode", () => {
+  const tempDir = makeTempDir("agy-magpie-cfg-");
+  const pluginDataDir = path.join(tempDir, "plugin-data");
+  const cliDir = path.join(tempDir, ".gemini", "antigravity-cli");
+  const magpiePath = path.join(cliDir, "magpie-settings.json");
+  try {
+    // Missing magpie-settings.json throws clear error.
+    assert.throws(
+      () =>
+        loadWorkerConfig({
+          env: {
+            USERPROFILE: tempDir,
+            PLUGIN_DATA: pluginDataDir,
+            AGY_WORKER_SETTINGS_PATH: "magpie",
+            AGY_WORKER_API_KEY: "default",
+            AGY_WORKER_BASE_URL: "default",
+          },
+        }),
+      /未找到 settingsPath 指定的文件/
+    );
+
+    fs.mkdirSync(cliDir, { recursive: true });
+    fs.writeFileSync(magpiePath, JSON.stringify({ modelProvider: "custom", model: "magpie/api-xulm/gemini-4-neon" }), "utf8");
+
+    const loadedMagpie = loadWorkerConfig({
+      env: {
+        USERPROFILE: tempDir,
+        PLUGIN_DATA: pluginDataDir,
+        AGY_WORKER_SETTINGS_PATH: "magpie",
+        AGY_WORKER_API_KEY: "default",
+        AGY_WORKER_BASE_URL: "default",
+      },
+    });
+    assert.equal(loadedMagpie.settingsPath, magpiePath);
+    assert.equal(loadedMagpie.apiKey, "");
+    assert.equal(loadedMagpie.baseUrl, "");
+
+    const loadedExplicit = loadWorkerConfig({
+      env: {
+        USERPROFILE: tempDir,
+        PLUGIN_DATA: pluginDataDir,
+        AGY_WORKER_SETTINGS_PATH: "%USERPROFILE%\\.gemini\\antigravity-cli\\magpie-settings.json",
+      },
+    });
+    assert.equal(loadedExplicit.settingsPath, magpiePath);
+
+    const loadedDefault = loadWorkerConfig({
+      env: {
+        USERPROFILE: tempDir,
+        PLUGIN_DATA: pluginDataDir,
+        AGY_WORKER_SETTINGS_PATH: "default",
+        AGY_WORKER_API_KEY: "sk-byok-ok",
+        AGY_WORKER_BASE_URL: "https://byok.example.com",
+      },
+    });
+    assert.equal(loadedDefault.settingsPath, path.join(pluginDataDir, "byok-settings.json"));
+    assert.equal(fs.existsSync(loadedDefault.settingsPath), true);
+
+    const loadedNone = loadWorkerConfig({
+      env: {
+        USERPROFILE: tempDir,
+        PLUGIN_DATA: pluginDataDir,
+        AGY_WORKER_SETTINGS_PATH: "none",
+        AGY_WORKER_API_KEY: "sk-byok-ok",
+        AGY_WORKER_BASE_URL: "https://byok.example.com",
+      },
+    });
+    assert.equal(loadedNone.settingsPath, "");
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("runner.js & bundled dist/index.mjs: passes --settings magpie-settings.json without injecting empty GEMINI_API_KEY/BASE_URL", async () => {
+  assert.equal(fs.existsSync(DIST_ENTRY), true, "dist/index.mjs must exist before running tests (run npm run build)");
+  const tempDir = makeTempDir("agy-magpie-e2e-");
+  const pluginDataDir = path.join(tempDir, "plugin-data");
+  const cliDir = path.join(tempDir, ".gemini", "antigravity-cli");
+  const magpiePath = path.join(cliDir, "magpie-settings.json");
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.writeFileSync(magpiePath, JSON.stringify({ modelProvider: "custom" }), "utf8");
+
+  const mockCli = writeMockScript(
+    tempDir,
+    "mock-magpie-agy.mjs",
+    `
+    console.log(JSON.stringify({ event: "init", conversation_id: "conv_magpie_1", init: { model: "magpie-model" } }));
+    console.log(JSON.stringify({
+      event: "result",
+      result: {
+        conversation_id: "conv_magpie_1",
+        status: "SUCCESS",
+        response: JSON.stringify({
+          args: process.argv.slice(2),
+          hasGeminiKey: Object.prototype.hasOwnProperty.call(process.env, "GEMINI_API_KEY"),
+          hasBaseUrl: Object.prototype.hasOwnProperty.call(process.env, "GOOGLE_GEMINI_BASE_URL")
+        })
+      }
+    }));
+    `
+  );
+
+  // Direct runCliTask check with clean env (no GEMINI_API_KEY/GOOGLE_GEMINI_BASE_URL in parent)
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevBaseUrl = process.env.GOOGLE_GEMINI_BASE_URL;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GOOGLE_GEMINI_BASE_URL;
+
+  const client = new Client({ name: "magpie-dist-client", version: "1.0.0" });
+  const childProcessEnv = { ...process.env };
+  delete childProcessEnv.GEMINI_API_KEY;
+  delete childProcessEnv.GOOGLE_GEMINI_BASE_URL;
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [DIST_ENTRY],
+    env: {
+      ...childProcessEnv,
+      USERPROFILE: tempDir,
+      PLUGIN_DATA: pluginDataDir,
+      AGY_WORKER_SETTINGS_PATH: "magpie",
+      AGY_WORKER_API_KEY: "default",
+      AGY_WORKER_BASE_URL: "default",
+      AGY_WORKER_BIN: mockCli,
+    },
+    stderr: "pipe",
+  });
+
+  try {
+    const directRes = await runCliTask({
+      task: "magpie direct test",
+      workdir: tempDir,
+      config: makeBaseConfig(mockCli, { settingsPath: magpiePath, apiKey: "", baseUrl: "" }),
+    });
+    assert.equal(directRes.status, "success");
+    const directSummary = JSON.parse(directRes.summary);
+    assert.equal(directSummary.args[directSummary.args.indexOf("--settings") + 1], magpiePath);
+    assert.equal(directSummary.hasGeminiKey, false);
+    assert.equal(directSummary.hasBaseUrl, false);
+
+    await client.connect(transport);
+    const callRes = await client.callTool({
+      name: "delegate_to_cli",
+      arguments: {
+        task: "magpie dist test",
+        workdir: tempDir,
+      },
+    });
+    const payload = JSON.parse(callRes.content[0].text);
+    assert.equal(payload.status, "success");
+    assert.equal(payload.session_id, "conv_magpie_1");
+    const distSummary = JSON.parse(payload.summary);
+    assert.equal(distSummary.args[distSummary.args.indexOf("--settings") + 1], magpiePath);
+    assert.equal(distSummary.hasGeminiKey, false);
+    assert.equal(distSummary.hasBaseUrl, false);
+  } finally {
+    await client.close();
+    if (prevGeminiKey !== undefined) {
+      process.env.GEMINI_API_KEY = prevGeminiKey;
+    }
+    if (prevBaseUrl !== undefined) {
+      process.env.GOOGLE_GEMINI_BASE_URL = prevBaseUrl;
+    }
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });

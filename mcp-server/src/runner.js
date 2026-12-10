@@ -26,12 +26,85 @@ export const CLI_FLAGS = Object.freeze({
 
 export const SUMMARY_MAX_CHARS = 4000;
 export const STDERR_TAIL_MAX_CHARS = 1500;
+export const DEFAULT_WAIT_MS = 60000;
+export const RECENT_EVENTS_LIMIT = 20;
+export const MAX_COMPLETED_TASKS = 20;
 const STDIN_PROMPT_THRESHOLD = 24000;
+const WAIT_TIMEOUT_SENTINEL = Symbol("wait_timeout");
 
 const activeTasks = new Map();
+const completedTasks = new Map();
 
 export function getActiveTaskIds() {
   return [...activeTasks.keys()];
+}
+
+function recordCompletedTask(result) {
+  if (!result || !result.task_id) {
+    return;
+  }
+  completedTasks.set(result.task_id, result);
+  while (completedTasks.size > MAX_COMPLETED_TASKS) {
+    const oldestKey = completedTasks.keys().next().value;
+    completedTasks.delete(oldestKey);
+  }
+}
+
+function buildRunningSnapshot(entry) {
+  return {
+    status: "running",
+    task_id: entry.taskId,
+    session_id: entry.getSessionId(),
+    model_used: entry.modelUsed,
+    effort_used: entry.effortUsed,
+    duration_ms: Date.now() - entry.startedAt,
+    recent_events: [...entry.recentEvents],
+    summary: "",
+    changed_files: [],
+    log_file: entry.logFile,
+    error: null,
+    hint: "任务仍在后台运行中。请调用 get_cli_task_status 传入 task_id 继续等待结果，或调用 abort_cli_task 中止任务。",
+  };
+}
+
+async function waitForTaskEntry(entry, waitMs, onEvent) {
+  if (entry.finished && entry.finalResult) {
+    return entry.finalResult;
+  }
+
+  if (typeof onEvent === "function") {
+    entry.listeners.add(onEvent);
+  }
+
+  let timer = null;
+  try {
+    if (waitMs === 0) {
+      return entry.finished && entry.finalResult ? entry.finalResult : buildRunningSnapshot(entry);
+    }
+
+    if (typeof waitMs !== "number" || !Number.isFinite(waitMs) || waitMs < 0) {
+      return await entry.donePromise;
+    }
+
+    const winner = await Promise.race([
+      entry.donePromise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(WAIT_TIMEOUT_SENTINEL), waitMs);
+      }),
+    ]);
+
+    if (winner === WAIT_TIMEOUT_SENTINEL) {
+      return entry.finished && entry.finalResult ? entry.finalResult : buildRunningSnapshot(entry);
+    }
+    return winner;
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+    if (typeof onEvent === "function") {
+      entry.listeners.delete(onEvent);
+    }
+  }
 }
 
 function previewText(text, maxLen = 160) {
@@ -599,12 +672,13 @@ export async function runCliTask({
   effort = "",
   resumeSessionId = "",
   timeoutMs,
+  waitMs,
   config,
   onEvent,
 }) {
   const taskId = generateTaskId();
   const startedAt = Date.now();
-  const secrets = [config.apiKey];
+  const secrets = config.apiKey ? [config.apiKey] : [];
 
   const explicitModel = typeof model === "string" ? model.trim() : "";
   const effectiveModel = explicitModel || (config.defaultModel || "").trim();
@@ -623,12 +697,23 @@ export async function runCliTask({
   const logger = createTaskLogger({ workdir, secrets });
   logger.writeStart({ taskId, modelUsed, effortUsed, resumeSessionId: effectiveResume });
 
+  let capturedSessionId = null;
+  const listeners = new Set();
+  if (typeof onEvent === "function") {
+    listeners.add(onEvent);
+  }
+  const recentEvents = [];
+
   function emitLine(line) {
     const safeLine = redactSecrets(line, secrets);
     logger.writeLine(safeLine);
-    if (typeof onEvent === "function") {
+    recentEvents.push(safeLine);
+    if (recentEvents.length > RECENT_EVENTS_LIMIT) {
+      recentEvents.shift();
+    }
+    for (const listener of [...listeners]) {
       try {
-        onEvent(safeLine);
+        listener(safeLine);
       } catch {
         // Never allow logging/progress listener failures to break CLI execution.
       }
@@ -643,7 +728,7 @@ export async function runCliTask({
     const message = redactSecrets(`解析 agy 可执行文件失败: ${err.message}`, secrets);
     emitLine(`[ERROR] ${message}`);
     logger.writeEnd({ taskId, status: "error", durationMs, sessionId: null });
-    return {
+    const errResult = {
       status: "error",
       task_id: taskId,
       session_id: null,
@@ -655,6 +740,8 @@ export async function runCliTask({
       log_file: logger.logFile,
       error: message,
     };
+    recordCompletedTask(errResult);
+    return errResult;
   }
 
   const useStdin = resolvedExec.viaCmdFallback || task.length > STDIN_PROMPT_THRESHOLD;
@@ -669,13 +756,17 @@ export async function runCliTask({
     useStdin,
   });
 
-  // Strict auth isolation: inject BYOK credentials only in childEnv and strip conflicting GOOGLE_API_KEY.
-  const childEnv = {
-    ...process.env,
-    GEMINI_API_KEY: config.apiKey,
-    GOOGLE_GEMINI_BASE_URL: config.baseUrl,
-  };
-  delete childEnv.GOOGLE_API_KEY;
+  // Strict auth isolation: inject BYOK credentials only in childEnv when configured and strip conflicting GOOGLE_API_KEY.
+  const childEnv = { ...process.env };
+  if (config.apiKey) {
+    childEnv.GEMINI_API_KEY = config.apiKey;
+  }
+  if (config.baseUrl) {
+    childEnv.GOOGLE_GEMINI_BASE_URL = config.baseUrl;
+  }
+  if (config.apiKey || config.baseUrl) {
+    delete childEnv.GOOGLE_API_KEY;
+  }
 
   const child = spawn(resolvedExec.command, [...resolvedExec.prefixArgs, ...cliArgs], {
     cwd: workdir,
@@ -688,9 +779,20 @@ export async function runCliTask({
   const taskState = {
     taskId,
     child,
+    workdir,
+    startedAt,
+    modelUsed,
+    effortUsed,
+    logFile: logger.logFile,
+    getSessionId: () => capturedSessionId,
+    recentEvents,
+    listeners,
     aborted: false,
     timedOut: false,
     killPromise: null,
+    finished: false,
+    finalResult: null,
+    donePromise: null,
   };
   activeTasks.set(taskId, taskState);
 
@@ -702,7 +804,6 @@ export async function runCliTask({
     child.stdin.end();
   }
 
-  let capturedSessionId = null;
   let finalResponse = null;
   let streamErrorText = null;
   let stderrTail = "";
@@ -763,7 +864,7 @@ export async function runCliTask({
     stderrRl.on("close", resolve);
   });
 
-  const exitInfo = await new Promise((resolve) => {
+  const exitPromise = new Promise((resolve) => {
     child.on("error", (err) => {
       spawnError = err;
       resolve({ code: null, signal: null });
@@ -773,87 +874,135 @@ export async function runCliTask({
     });
   });
 
-  await Promise.all([stdoutDone, stderrDone]);
+  taskState.donePromise = (async () => {
+    const exitInfo = await exitPromise;
+    await Promise.all([stdoutDone, stderrDone]);
 
-  if (timeoutHandle) {
-    clearTimeout(timeoutHandle);
-  }
-  if (taskState.killPromise) {
-    await taskState.killPromise;
-  }
-  activeTasks.delete(taskId);
-
-  const durationMs = Date.now() - startedAt;
-
-  let status = "success";
-  if (taskState.aborted) {
-    status = "aborted";
-  } else if (taskState.timedOut) {
-    status = "timeout";
-  } else if (spawnError || exitInfo.code !== 0 || streamErrorText) {
-    status = "error";
-  }
-
-  let rawSummary = "";
-  if (typeof finalResponse === "string" && finalResponse.length > 0) {
-    rawSummary = finalResponse;
-  } else if (assistantDeltas.length > 0) {
-    rawSummary = assistantDeltas.join("");
-  } else if (plainTextLines.length > 0) {
-    rawSummary = plainTextLines.join("\n");
-  }
-
-  let summary = redactSecrets(rawSummary.trim(), secrets);
-  if (summary.length > SUMMARY_MAX_CHARS) {
-    summary = `${summary.slice(0, SUMMARY_MAX_CHARS)}\n\n[输出已截断，超过 ${SUMMARY_MAX_CHARS} 字符，完整日志见: ${logger.logFile}]`;
-  }
-
-  let errorMessage = null;
-  if (status === "aborted") {
-    errorMessage = "任务已被手动中止 (abort_cli_task)。";
-  } else if (status === "timeout") {
-    errorMessage = `任务执行超时 (${effectiveTimeoutMs}ms)，已强制终止进程树。`;
-  } else if (status === "error") {
-    const parts = [];
-    if (spawnError) {
-      parts.push(`启动 agy CLI 失败: ${spawnError.message}`);
-    } else if (exitInfo.code !== 0 && exitInfo.code !== null) {
-      parts.push(`agy CLI 退出码: ${exitInfo.code}`);
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
     }
-    if (streamErrorText) {
-      parts.push(streamErrorText);
-    }
-    if (stderrTail) {
-      parts.push(`STDERR:\n${stderrTail}`);
-    }
-    let combinedErr = parts.join("\n") || "agy CLI 执行失败。";
-
-    if (
-      effectiveResume &&
-      /(resume|conversation|session|unknown flag|unrecognized|invalid|not found|unsupported)/i.test(combinedErr)
-    ) {
-      combinedErr +=
-        "\n提示: 当前 agy CLI 可能不支持无头模式下的会话恢复或该 session_id 已失效，请移除 resume_session_id 后作为新任务重试。";
+    if (taskState.killPromise) {
+      await taskState.killPromise;
     }
 
-    errorMessage = redactSecrets(combinedErr, secrets);
+    const durationMs = Date.now() - startedAt;
+
+    let status = "success";
+    if (taskState.aborted) {
+      status = "aborted";
+    } else if (taskState.timedOut) {
+      status = "timeout";
+    } else if (spawnError || exitInfo.code !== 0 || streamErrorText) {
+      status = "error";
+    }
+
+    let rawSummary = "";
+    if (typeof finalResponse === "string" && finalResponse.length > 0) {
+      rawSummary = finalResponse;
+    } else if (assistantDeltas.length > 0) {
+      rawSummary = assistantDeltas.join("");
+    } else if (plainTextLines.length > 0) {
+      rawSummary = plainTextLines.join("\n");
+    }
+
+    let summary = redactSecrets(rawSummary.trim(), secrets);
+    if (summary.length > SUMMARY_MAX_CHARS) {
+      summary = `${summary.slice(0, SUMMARY_MAX_CHARS)}\n\n[输出已截断，超过 ${SUMMARY_MAX_CHARS} 字符，完整日志见: ${logger.logFile}]`;
+    }
+
+    let errorMessage = null;
+    if (status === "aborted") {
+      errorMessage = "任务已被手动中止 (abort_cli_task)。";
+    } else if (status === "timeout") {
+      errorMessage = `任务执行超时 (${effectiveTimeoutMs}ms)，已强制终止进程树。`;
+    } else if (status === "error") {
+      const parts = [];
+      if (spawnError) {
+        parts.push(`启动 agy CLI 失败: ${spawnError.message}`);
+      } else if (exitInfo.code !== 0 && exitInfo.code !== null) {
+        parts.push(`agy CLI 退出码: ${exitInfo.code}`);
+      }
+      if (streamErrorText) {
+        parts.push(streamErrorText);
+      }
+      if (stderrTail) {
+        parts.push(`STDERR:\n${stderrTail}`);
+      }
+      let combinedErr = parts.join("\n") || "agy CLI 执行失败。";
+
+      if (
+        effectiveResume &&
+        /(resume|conversation|session|unknown flag|unrecognized|invalid|not found|unsupported)/i.test(combinedErr)
+      ) {
+        combinedErr +=
+          "\n提示: 当前 agy CLI 可能不支持无头模式下的会话恢复或该 session_id 已失效，请移除 resume_session_id 后作为新任务重试。";
+      }
+
+      errorMessage = redactSecrets(combinedErr, secrets);
+    }
+
+    logger.writeEnd({ taskId, status, durationMs, sessionId: capturedSessionId });
+
+    const changedFiles = await getGitChangedFiles(workdir);
+
+    const finalResult = {
+      status,
+      task_id: taskId,
+      session_id: capturedSessionId,
+      model_used: modelUsed,
+      effort_used: effortUsed,
+      duration_ms: durationMs,
+      summary,
+      changed_files: changedFiles,
+      log_file: logger.logFile,
+      error: errorMessage,
+    };
+
+    taskState.finished = true;
+    taskState.finalResult = finalResult;
+    recordCompletedTask(finalResult);
+    activeTasks.delete(taskId);
+    return finalResult;
+  })();
+
+  return await waitForTaskEntry(taskState, waitMs, onEvent);
+}
+
+/**
+ * Query or continue waiting for an active or recently completed CLI task.
+ */
+export async function getCliTaskStatus({ taskId, waitMs = DEFAULT_WAIT_MS, onEvent } = {}) {
+  let resolvedId = typeof taskId === "string" ? taskId.trim() : "";
+
+  if (!resolvedId) {
+    if (activeTasks.size === 1) {
+      resolvedId = activeTasks.keys().next().value;
+    } else {
+      return {
+        status: activeTasks.size > 0 ? "running" : "idle",
+        active_task_ids: [...activeTasks.keys()],
+        recent_completed_task_ids: [...completedTasks.keys()],
+        message:
+          activeTasks.size > 0
+            ? `当前有 ${activeTasks.size} 个运行中任务，请传入 task_id 查询。`
+            : "当前没有运行中的 CLI 任务。",
+      };
+    }
   }
 
-  logger.writeEnd({ taskId, status, durationMs, sessionId: capturedSessionId });
+  if (completedTasks.has(resolvedId)) {
+    return completedTasks.get(resolvedId);
+  }
 
-  const changedFiles = await getGitChangedFiles(workdir);
+  const entry = activeTasks.get(resolvedId);
+  if (entry) {
+    return await waitForTaskEntry(entry, waitMs, onEvent);
+  }
 
   return {
-    status,
-    task_id: taskId,
-    session_id: capturedSessionId,
-    model_used: modelUsed,
-    effort_used: effortUsed,
-    duration_ms: durationMs,
-    summary,
-    changed_files: changedFiles,
-    log_file: logger.logFile,
-    error: errorMessage,
+    status: "not_found",
+    task_id: resolvedId,
+    error: `未找到任务: ${resolvedId}`,
   };
 }
 

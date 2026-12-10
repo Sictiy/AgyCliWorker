@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 
 export const DEFAULT_SETTINGS_TEMPLATE = "%USERPROFILE%\\.gemini\\antigravity-cli\\byok-settings.json";
+export const DEFAULT_MAGPIE_SETTINGS_TEMPLATE = "%USERPROFILE%\\.gemini\\antigravity-cli\\magpie-settings.json";
 export const DEFAULT_CONFIG_PATH = path.join(os.homedir(), ".gemini", "antigravity-cli", "worker-env.json");
 export const VALID_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 
@@ -129,12 +130,19 @@ export function redactSecrets(text, secrets = []) {
 const workerConfigSchema = z.object({
   agyBin: z.string().trim().min(1, "agyBin 不能为空").default("agy"),
   settingsPath: z.string().optional().default(""),
-  apiKey: z.string().trim().min(1, "apiKey 必填且不能为空"),
+  apiKey: z
+    .string()
+    .optional()
+    .default("")
+    .transform((val) => normalizeOptionalSetting(val)),
   baseUrl: z
     .string()
-    .trim()
-    .min(1, "baseUrl 必填且不能为空")
-    .regex(/^https?:\/\//i, "baseUrl 必须以 http:// 或 https:// 开头"),
+    .optional()
+    .default("")
+    .transform((val) => normalizeOptionalSetting(val))
+    .refine((val) => val === "" || /^https?:\/\//i.test(val), {
+      message: "baseUrl 必须以 http:// 或 https:// 开头",
+    }),
   defaultModel: z
     .string()
     .optional()
@@ -211,14 +219,12 @@ export function loadWorkerConfig(options = {}) {
   let hasExplicitSettingsPath = Object.prototype.hasOwnProperty.call(fileData, "settingsPath");
   const mergedRaw = { ...fileData };
 
-  const envApiKey = readEnvValue(env, "AGY_WORKER_API_KEY");
-  if (envApiKey) {
-    mergedRaw.apiKey = envApiKey;
+  if (hasUsableEnvVar(env, "AGY_WORKER_API_KEY")) {
+    mergedRaw.apiKey = env.AGY_WORKER_API_KEY;
   }
 
-  const envBaseUrl = readEnvValue(env, "AGY_WORKER_BASE_URL");
-  if (envBaseUrl) {
-    mergedRaw.baseUrl = envBaseUrl;
+  if (hasUsableEnvVar(env, "AGY_WORKER_BASE_URL")) {
+    mergedRaw.baseUrl = env.AGY_WORKER_BASE_URL;
   }
 
   const envBin = readEnvValue(env, "AGY_WORKER_BIN");
@@ -269,9 +275,43 @@ export function loadWorkerConfig(options = {}) {
   }
 
   const data = validation.data;
-  let resolvedSettingsPath = "";
+  const trimmedSettings = data.settingsPath.trim();
 
-  if (!hasExplicitSettingsPath) {
+  let settingsMode = "default";
+  let customSettingsInput = "";
+  if (hasExplicitSettingsPath) {
+    if (trimmedSettings === "" || /^none$/i.test(trimmedSettings)) {
+      settingsMode = "none";
+    } else if (/^(default|auto)$/i.test(trimmedSettings)) {
+      settingsMode = "default";
+    } else if (/^magpie$/i.test(trimmedSettings)) {
+      settingsMode = "custom";
+      customSettingsInput = DEFAULT_MAGPIE_SETTINGS_TEMPLATE;
+    } else {
+      settingsMode = "custom";
+      customSettingsInput = trimmedSettings;
+    }
+  }
+
+  const isCustomSettingsPath = settingsMode === "custom";
+  if (!isCustomSettingsPath && (!data.apiKey || !data.baseUrl)) {
+    const missing = [];
+    if (!data.apiKey) {
+      missing.push("apiKey: apiKey 必填且不能为空");
+    }
+    if (!data.baseUrl) {
+      missing.push("baseUrl: baseUrl 必填且不能为空");
+    }
+    const sourceLabel = loadedConfigPath ? ` (${loadedConfigPath})` : "";
+    throw new Error(
+      `配置校验失败${sourceLabel}: ${missing.join("; ")}。请在 Antigravity 插件配置中（Customizations > Installed > AGY CLI Worker）填写 API Key 和 Base URL，或提供 worker-env.json（若使用 magpie 等自定义 settings 托管认证，可先配置 Settings 文件路径）。`
+    );
+  }
+
+  let resolvedSettingsPath = "";
+  if (settingsMode === "none") {
+    resolvedSettingsPath = "";
+  } else if (settingsMode === "default") {
     const pluginDataDir = readEnvValue(env, "PLUGIN_DATA");
     const defaultSettingsPath = pluginDataDir
       ? path.join(expandPath(pluginDataDir, env), "byok-settings.json")
@@ -283,11 +323,10 @@ export function loadWorkerConfig(options = {}) {
     }
     resolvedSettingsPath = defaultSettingsPath;
   } else {
-    const trimmedSettings = data.settingsPath.trim();
-    resolvedSettingsPath = trimmedSettings ? expandPath(trimmedSettings, env) : "";
-    if (resolvedSettingsPath && !skipSettingsExistCheck && !fs.existsSync(resolvedSettingsPath)) {
+    resolvedSettingsPath = expandPath(customSettingsInput, env);
+    if (!skipSettingsExistCheck && !fs.existsSync(resolvedSettingsPath)) {
       throw new Error(
-        `未找到 settingsPath 指定的文件: ${resolvedSettingsPath}。请将 config/byok-settings.example.json 复制到该路径，或修正配置中的 settingsPath。`
+        `未找到 settingsPath 指定的文件: ${resolvedSettingsPath}。请确认该配置文件已存在（例如 magpie-settings.json），或修正配置中的 Settings 文件路径。`
       );
     }
   }

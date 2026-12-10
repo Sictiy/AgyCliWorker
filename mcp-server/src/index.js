@@ -5,9 +5,76 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { VALID_EFFORTS, loadWorkerConfig, redactSecrets } from "./config.js";
-import { abortAllCliTasks, abortCliTask, runCliTask } from "./runner.js";
+import { DEFAULT_WAIT_MS, abortAllCliTasks, abortCliTask, getCliTaskStatus, runCliTask } from "./runner.js";
 
 const PROGRESS_THROTTLE_MS = 1500;
+const HEARTBEAT_INTERVAL_MS = 10000;
+
+function createEventBridge({ server, extra, label }) {
+  const startedAt = Date.now();
+  const progressToken = extra?._meta?.progressToken;
+  let lastActivityAt = startedAt;
+  let lastProgressAt = 0;
+  let progressStep = 0;
+
+  function send(message, forceProgress = false) {
+    try {
+      Promise.resolve(
+        server.sendLoggingMessage({
+          level: "info",
+          logger: "agy-worker",
+          data: message,
+        })
+      ).catch(() => {});
+    } catch {
+      // Ignore when client does not support logging notifications.
+    }
+
+    if (progressToken !== undefined && typeof extra?.sendNotification === "function") {
+      const now = Date.now();
+      if (forceProgress || now - lastProgressAt >= PROGRESS_THROTTLE_MS) {
+        lastProgressAt = now;
+        progressStep += 1;
+        try {
+          Promise.resolve(
+            extra.sendNotification({
+              method: "notifications/progress",
+              params: {
+                progressToken,
+                progress: progressStep,
+                message,
+              },
+            })
+          ).catch(() => {});
+        } catch {
+          // Ignore progress notification failures.
+        }
+      }
+    }
+  }
+
+  const heartbeatTimer = setInterval(() => {
+    const now = Date.now();
+    if (now - lastActivityAt >= HEARTBEAT_INTERVAL_MS) {
+      lastActivityAt = now;
+      const elapsedSec = Math.floor((now - startedAt) / 1000);
+      send(`[HEARTBEAT] ${label} running (${elapsedSec}s elapsed)...`, true);
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  if (typeof heartbeatTimer.unref === "function") {
+    heartbeatTimer.unref();
+  }
+
+  return {
+    onEvent(formattedLine) {
+      lastActivityAt = Date.now();
+      send(formattedLine, false);
+    },
+    stop() {
+      clearInterval(heartbeatTimer);
+    },
+  };
+}
 
 function toTextResult(payload) {
   return {
@@ -68,10 +135,18 @@ export function createWorkerServer() {
           .number()
           .positive()
           .optional()
-          .describe("可选。超时时间（毫秒），默认读取 worker-env.json 中的 defaultTimeoutMs（通常 300000）。"),
+          .describe("可选。子进程总超时时间（毫秒），默认读取 worker-env.json 中的 defaultTimeoutMs（通常 300000）。"),
+        wait_ms: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe(
+            "可选。本次调用最多等待的毫秒数（默认 60000，防止长任务超过 100 秒触发断连）。若到期仍未完成将返回 status='running' 与 task_id，随后调用 get_cli_task_status 继续等待；传 0 立即异步返回。"
+          ),
       },
     },
-    async ({ task, workdir, model, effort, resume_session_id, timeout_ms }, extra) => {
+    async ({ task, workdir, model, effort, resume_session_id, timeout_ms, wait_ms }, extra) => {
       if (!path.isAbsolute(workdir)) {
         return toTextResult(
           buildErrorResult({
@@ -118,58 +193,60 @@ export function createWorkerServer() {
         );
       }
 
-      const progressToken = extra?._meta?.progressToken;
-      let lastProgressAt = 0;
-      let progressStep = 0;
+      const bridge = createEventBridge({ server, extra, label: "delegate_to_cli" });
+      try {
+        const result = await runCliTask({
+          task,
+          workdir,
+          model,
+          effort,
+          resumeSessionId: resume_session_id,
+          timeoutMs: timeout_ms,
+          waitMs: wait_ms ?? DEFAULT_WAIT_MS,
+          config,
+          onEvent: bridge.onEvent,
+        });
+        return toTextResult(result);
+      } finally {
+        bridge.stop();
+      }
+    }
+  );
 
-      const onEvent = (formattedLine) => {
-        try {
-          Promise.resolve(
-            server.sendLoggingMessage({
-              level: "info",
-              logger: "agy-worker",
-              data: formattedLine,
-            })
-          ).catch(() => {});
-        } catch {
-          // Ignore when client does not support logging notifications.
-        }
-
-        if (progressToken !== undefined && typeof extra?.sendNotification === "function") {
-          const now = Date.now();
-          if (now - lastProgressAt >= PROGRESS_THROTTLE_MS) {
-            lastProgressAt = now;
-            progressStep += 1;
-            try {
-              Promise.resolve(
-                extra.sendNotification({
-                  method: "notifications/progress",
-                  params: {
-                    progressToken,
-                    progress: progressStep,
-                    message: formattedLine,
-                  },
-                })
-              ).catch(() => {});
-            } catch {
-              // Ignore progress notification failures.
-            }
-          }
-        }
-      };
-
-      const result = await runCliTask({
-        task,
-        workdir,
-        model,
-        effort,
-        resumeSessionId: resume_session_id,
-        timeoutMs: timeout_ms,
-        config,
-        onEvent,
+  server.registerTool(
+    "get_cli_task_status",
+    {
+      description:
+        "查询或继续等待后台运行中的 agy CLI 子任务；若任务已结束则立即返回完整结果。",
+      inputSchema: {
+        task_id: z
+          .string()
+          .optional()
+          .describe("要查询或继续等待的 task_id；若不传且当前仅有 1 个运行中任务则自动查询该任务。"),
+        wait_ms: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("可选。本次最多等待的毫秒数（默认 60000）；传 0 表示立即返回当前快照而不等待。"),
+      },
+    },
+    async ({ task_id, wait_ms }, extra) => {
+      const bridge = createEventBridge({
+        server,
+        extra,
+        label: task_id ? `task ${task_id}` : "get_cli_task_status",
       });
-
-      return toTextResult(result);
+      try {
+        const result = await getCliTaskStatus({
+          taskId: task_id,
+          waitMs: wait_ms ?? DEFAULT_WAIT_MS,
+          onEvent: bridge.onEvent,
+        });
+        return toTextResult(result);
+      } finally {
+        bridge.stop();
+      }
     }
   );
 

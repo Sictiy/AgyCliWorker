@@ -21,10 +21,14 @@ agy plugin install D:\WorkSpaceLocal\AgyCliWorker
 1. 打开 Antigravity 左侧边栏的 **Customizations > Installed**（或在 CLI 中运行 `/plugin` 进入 **Installed** 页签）。
 2. 找到 **AGY CLI Worker** 并点击启用（Toggle On）。
 3. 在弹出的配置窗口中填写配置即可生效：
-   - **API Key**（`AGY_WORKER_API_KEY`，必填）：第三方 Gemini 兼容 API 的密钥
-   - **Base URL**（`AGY_WORKER_BASE_URL`，必填）：第三方 Gemini 兼容 API 端点地址
-   - **默认模型**（`AGY_WORKER_DEFAULT_MODEL`，可选）：默认使用的模型名称；若弹窗要求必填但希望沿用 `agy` CLI 自身默认模型，可填 `default`（或留空）
-   - **默认推理等级**（`AGY_WORKER_DEFAULT_EFFORT`，可选）：可选 `low` / `medium` / `high` / `xhigh` / `max`；填 `default`（或留空）则使用 `agy` CLI 默认推理等级
+   - **API Key**（`AGY_WORKER_API_KEY`）：第三方 Gemini 兼容 API 的密钥（若使用 `magpie` 等自定义 Settings 文件托管认证，可填 `default` 跳过环境变量注入）
+   - **Base URL**（`AGY_WORKER_BASE_URL`）：第三方 Gemini 兼容 API 端点地址（若已由自定义 Settings 文件托管，可填 `default` 跳过）
+   - **Settings 文件路径**（`AGY_WORKER_SETTINGS_PATH`）：传递给 `agy --settings` 的配置文件路径（支持 `~` 与 `%USERPROFILE%`）：
+     - 填 **`magpie`**（或 **`~/.gemini/antigravity-cli/magpie-settings.json`**）：直接使用 Magpie 接管生成的配置文件
+     - 填 **`default`**（或留空）：自动使用并初始化 `${PLUGIN_DATA}\byok-settings.json`
+     - 填 **`none`**：不传递 `--settings` 参数
+   - **默认模型**（`AGY_WORKER_DEFAULT_MODEL`）：默认使用的模型名称（如 `magpie/api-xulm/gemini-4-neon` 或 `gemini-3.1-pro`）；填 `default`（或留空）则沿用 `agy` CLI 或 settings 文件中的默认模型
+   - **默认推理等级**（`AGY_WORKER_DEFAULT_EFFORT`）：可选 `low` / `medium` / `high` / `xhigh` / `max`；填 `default`（或留空）则使用 `agy` CLI 默认推理等级
 
 > **自动初始化说明**：首次执行任务时，插件会自动在 `${PLUGIN_DATA}\byok-settings.json` 生成默认 `{ "modelProvider": "gemini" }` 配置；`API Key` 仅在拉起 `agy` 子进程时注入，不污染 Windows 全局环境变量，也不会出现在日志或 MCP 返回值中。
 
@@ -52,9 +56,17 @@ Get-Content .agents\agy-live.log -Wait -Tail 30
 
 若只设置高阶参数，插件配置弹窗中填入的 `API Key` 和 `Base URL` 会自动覆盖合并，无需重复填写。
 
-### 可选：拦截内置 Subagent 的 Hook
+### 长任务防断连机制
 
-如果你希望强制禁止主 Agent 调用内置 `invoke_subagent`，可参考 [hooks/block-subagent.example.json](hooks/block-subagent.example.json)，将其中的 `"block-builtin-subagent"` 项合并到工作区的 `.agents/hooks.json` 或插件根目录的 `hooks.json`。
+为避免 `agy` CLI 耗时超过 100 秒导致客户端断连或超时：
+
+- **分段等待与断点续查**：`delegate_to_cli` 默认单次最多等待 `60000ms`（60 秒）；若任务仍在执行，会安全返回 `status: "running"` 与 `task_id`（后台子进程继续运行不中断），主 Agent 自动调用 `get_cli_task_status` 续等直至完成。
+- **10 秒保活心跳**：等待期间若连续 10 秒没有 CLI 输出，MCP Server 会主动发送 `[HEARTBEAT]` 日志与 `notifications/progress` 进度通知保活。
+- **不限工具调用上限**：`mcp_config.json` 已配置 `"timeoutSeconds": -1` 并启用三工具 `eager` 预加载，总耗时仅由 `timeout_ms`（默认 300000ms）控制。
+
+### 默认开启的 Subagent 拦截 Hook
+
+插件根目录内置 [hooks.json](hooks.json)，**启用插件后默认拦截主 Agent 调用内置 `invoke_subagent`**，并引导其改用 `delegate_to_cli` 委派给本地 `agy` CLI。如需临时关闭，可将插件目录 `hooks.json` 中的 `"enabled": true` 改为 `false`。
 
 ---
 
@@ -64,6 +76,7 @@ Get-Content .agents\agy-live.log -Wait -Tail 30
 AgyCliWorker/
 ├── plugin.json                         # Antigravity 原生插件清单
 ├── mcp_config.json                     # 插件内置 MCP Server 与变量声明（自动注册）
+├── hooks.json                          # 默认开启：拦截内置 invoke_subagent 的 PreToolUse Hook
 ├── assets/logo.svg                     # 插件图标
 ├── README.md                           # 本说明文档
 ├── config/
@@ -75,8 +88,8 @@ AgyCliWorker/
 │   ├── package.json
 │   ├── src/                            # Node.js ESM 源码
 │   └── test/runner.test.js             # 单元测试与 MCP stdio 集成测试
-├── skills/agy-cli-worker/SKILL.md      # 主 Agent 派活、选模与返工续传规范
-└── hooks/block-subagent.example.json   # 可选：拦截内置 invoke_subagent 的 Hook 示例
+├── skills/agy-cli-worker/SKILL.md      # 主 Agent 派活、选模、长任务等待与返工续传规范
+└── hooks/block-subagent.example.json   # Hook 配置备份参考
 ```
 
 ## 常见报错排查

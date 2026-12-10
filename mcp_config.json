@@ -5,10 +5,22 @@
       "args": [
         "${PLUGIN_ROOT}/mcp-server/dist/index.mjs"
       ],
-      "timeoutSeconds": 600,
+      "timeoutSeconds": -1,
+      "tools": {
+        "delegate_to_cli": {
+          "eager": true
+        },
+        "get_cli_task_status": {
+          "eager": true
+        },
+        "abort_cli_task": {
+          "eager": true
+        }
+      },
       "env": {
         "AGY_WORKER_API_KEY": "${AGY_WORKER_API_KEY}",
         "AGY_WORKER_BASE_URL": "${AGY_WORKER_BASE_URL}",
+        "AGY_WORKER_SETTINGS_PATH": "${AGY_WORKER_SETTINGS_PATH}",
         "AGY_WORKER_DEFAULT_MODEL": "${AGY_WORKER_DEFAULT_MODEL}",
         "AGY_WORKER_DEFAULT_EFFORT": "${AGY_WORKER_DEFAULT_EFFORT}"
       },
@@ -16,17 +28,22 @@
         {
           "name": "AGY_WORKER_API_KEY",
           "title": "API Key",
-          "description": "第三方 Gemini 兼容 API 的密钥（仅注入给 agy 子进程，不写入系统环境变量，不影响桌面端订阅登录）。"
+          "description": "第三方 Gemini 兼容 API 的密钥（仅注入给 agy 子进程，不影响桌面端订阅登录）；若已通过 Settings 文件路径（如 magpie）托管认证，可填 default 跳过注入。"
         },
         {
           "name": "AGY_WORKER_BASE_URL",
           "title": "Base URL",
-          "description": "第三方 Gemini 兼容 API 的端点地址（例如 https://your-gemini-compatible-endpoint）。"
+          "description": "第三方 Gemini 兼容 API 端点地址（例如 https://your-gemini-compatible-endpoint）；若已通过 Settings 文件路径（如 magpie）托管，可填 default 跳过注入。"
+        },
+        {
+          "name": "AGY_WORKER_SETTINGS_PATH",
+          "title": "Settings 文件路径",
+          "description": "传递给 agy --settings 的配置文件路径（支持 ~ 和 %USERPROFILE%）；填 magpie 使用 ~/.gemini/antigravity-cli/magpie-settings.json，填 default 或留空使用默认 byok-settings.json，填 none 禁用 --settings。"
         },
         {
           "name": "AGY_WORKER_DEFAULT_MODEL",
           "title": "默认模型",
-          "description": "默认使用的模型名称（如 gemini-3.1-pro）；填 default 或留空则使用 agy CLI 自身默认模型。"
+          "description": "默认使用的模型名称（如 gemini-3.1-pro）；填 default 或留空则使用 agy CLI 或 settings 文件中的默认模型。"
         },
         {
           "name": "AGY_WORKER_DEFAULT_EFFORT",

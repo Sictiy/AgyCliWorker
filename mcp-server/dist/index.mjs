@@ -21569,6 +21569,7 @@ var StdioServerTransport = class {
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+var DEFAULT_MAGPIE_SETTINGS_TEMPLATE = "%USERPROFILE%\\.gemini\\antigravity-cli\\magpie-settings.json";
 var DEFAULT_CONFIG_PATH = path.join(os.homedir(), ".gemini", "antigravity-cli", "worker-env.json");
 var VALID_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 var UNEXPANDED_PLACEHOLDER_RE = /^\$\{[A-Z0-9_]+\}$/;
@@ -21661,8 +21662,10 @@ function redactSecrets(text, secrets = []) {
 var workerConfigSchema = external_exports.object({
   agyBin: external_exports.string().trim().min(1, "agyBin \u4E0D\u80FD\u4E3A\u7A7A").default("agy"),
   settingsPath: external_exports.string().optional().default(""),
-  apiKey: external_exports.string().trim().min(1, "apiKey \u5FC5\u586B\u4E14\u4E0D\u80FD\u4E3A\u7A7A"),
-  baseUrl: external_exports.string().trim().min(1, "baseUrl \u5FC5\u586B\u4E14\u4E0D\u80FD\u4E3A\u7A7A").regex(/^https?:\/\//i, "baseUrl \u5FC5\u987B\u4EE5 http:// \u6216 https:// \u5F00\u5934"),
+  apiKey: external_exports.string().optional().default("").transform((val) => normalizeOptionalSetting(val)),
+  baseUrl: external_exports.string().optional().default("").transform((val) => normalizeOptionalSetting(val)).refine((val) => val === "" || /^https?:\/\//i.test(val), {
+    message: "baseUrl \u5FC5\u987B\u4EE5 http:// \u6216 https:// \u5F00\u5934"
+  }),
   defaultModel: external_exports.string().optional().default("").transform((val) => normalizeOptionalSetting(val)),
   defaultEffort: external_exports.string().optional().default("").transform((val) => normalizeOptionalSetting(val).toLowerCase()).refine((val) => val === "" || VALID_EFFORTS.includes(val), {
     message: `defaultEffort \u4EC5\u652F\u6301 ${VALID_EFFORTS.join(" / ")}\uFF0C\u6216\u586B\u5199 default / \u7559\u7A7A`
@@ -21715,13 +21718,11 @@ function loadWorkerConfig(options = {}) {
   }
   let hasExplicitSettingsPath = Object.prototype.hasOwnProperty.call(fileData, "settingsPath");
   const mergedRaw = { ...fileData };
-  const envApiKey = readEnvValue(env, "AGY_WORKER_API_KEY");
-  if (envApiKey) {
-    mergedRaw.apiKey = envApiKey;
+  if (hasUsableEnvVar(env, "AGY_WORKER_API_KEY")) {
+    mergedRaw.apiKey = env.AGY_WORKER_API_KEY;
   }
-  const envBaseUrl = readEnvValue(env, "AGY_WORKER_BASE_URL");
-  if (envBaseUrl) {
-    mergedRaw.baseUrl = envBaseUrl;
+  if (hasUsableEnvVar(env, "AGY_WORKER_BASE_URL")) {
+    mergedRaw.baseUrl = env.AGY_WORKER_BASE_URL;
   }
   const envBin = readEnvValue(env, "AGY_WORKER_BIN");
   if (envBin) {
@@ -21760,8 +21761,40 @@ function loadWorkerConfig(options = {}) {
     throw new Error(`\u914D\u7F6E\u6821\u9A8C\u5931\u8D25${sourceLabel}: ${details}\u3002${guidance}`);
   }
   const data = validation.data;
+  const trimmedSettings = data.settingsPath.trim();
+  let settingsMode = "default";
+  let customSettingsInput = "";
+  if (hasExplicitSettingsPath) {
+    if (trimmedSettings === "" || /^none$/i.test(trimmedSettings)) {
+      settingsMode = "none";
+    } else if (/^(default|auto)$/i.test(trimmedSettings)) {
+      settingsMode = "default";
+    } else if (/^magpie$/i.test(trimmedSettings)) {
+      settingsMode = "custom";
+      customSettingsInput = DEFAULT_MAGPIE_SETTINGS_TEMPLATE;
+    } else {
+      settingsMode = "custom";
+      customSettingsInput = trimmedSettings;
+    }
+  }
+  const isCustomSettingsPath = settingsMode === "custom";
+  if (!isCustomSettingsPath && (!data.apiKey || !data.baseUrl)) {
+    const missing = [];
+    if (!data.apiKey) {
+      missing.push("apiKey: apiKey \u5FC5\u586B\u4E14\u4E0D\u80FD\u4E3A\u7A7A");
+    }
+    if (!data.baseUrl) {
+      missing.push("baseUrl: baseUrl \u5FC5\u586B\u4E14\u4E0D\u80FD\u4E3A\u7A7A");
+    }
+    const sourceLabel = loadedConfigPath ? ` (${loadedConfigPath})` : "";
+    throw new Error(
+      `\u914D\u7F6E\u6821\u9A8C\u5931\u8D25${sourceLabel}: ${missing.join("; ")}\u3002\u8BF7\u5728 Antigravity \u63D2\u4EF6\u914D\u7F6E\u4E2D\uFF08Customizations > Installed > AGY CLI Worker\uFF09\u586B\u5199 API Key \u548C Base URL\uFF0C\u6216\u63D0\u4F9B worker-env.json\uFF08\u82E5\u4F7F\u7528 magpie \u7B49\u81EA\u5B9A\u4E49 settings \u6258\u7BA1\u8BA4\u8BC1\uFF0C\u53EF\u5148\u914D\u7F6E Settings \u6587\u4EF6\u8DEF\u5F84\uFF09\u3002`
+    );
+  }
   let resolvedSettingsPath = "";
-  if (!hasExplicitSettingsPath) {
+  if (settingsMode === "none") {
+    resolvedSettingsPath = "";
+  } else if (settingsMode === "default") {
     const pluginDataDir = readEnvValue(env, "PLUGIN_DATA");
     const defaultSettingsPath = pluginDataDir ? path.join(expandPath(pluginDataDir, env), "byok-settings.json") : path.join(os.homedir(), ".gemini", "antigravity-cli", "byok-settings.json");
     if (!skipSettingsExistCheck && !fs.existsSync(defaultSettingsPath)) {
@@ -21771,11 +21804,10 @@ function loadWorkerConfig(options = {}) {
     }
     resolvedSettingsPath = defaultSettingsPath;
   } else {
-    const trimmedSettings = data.settingsPath.trim();
-    resolvedSettingsPath = trimmedSettings ? expandPath(trimmedSettings, env) : "";
-    if (resolvedSettingsPath && !skipSettingsExistCheck && !fs.existsSync(resolvedSettingsPath)) {
+    resolvedSettingsPath = expandPath(customSettingsInput, env);
+    if (!skipSettingsExistCheck && !fs.existsSync(resolvedSettingsPath)) {
       throw new Error(
-        `\u672A\u627E\u5230 settingsPath \u6307\u5B9A\u7684\u6587\u4EF6: ${resolvedSettingsPath}\u3002\u8BF7\u5C06 config/byok-settings.example.json \u590D\u5236\u5230\u8BE5\u8DEF\u5F84\uFF0C\u6216\u4FEE\u6B63\u914D\u7F6E\u4E2D\u7684 settingsPath\u3002`
+        `\u672A\u627E\u5230 settingsPath \u6307\u5B9A\u7684\u6587\u4EF6: ${resolvedSettingsPath}\u3002\u8BF7\u786E\u8BA4\u8BE5\u914D\u7F6E\u6587\u4EF6\u5DF2\u5B58\u5728\uFF08\u4F8B\u5982 magpie-settings.json\uFF09\uFF0C\u6216\u4FEE\u6B63\u914D\u7F6E\u4E2D\u7684 Settings \u6587\u4EF6\u8DEF\u5F84\u3002`
       );
     }
   }
@@ -21909,8 +21941,73 @@ var CLI_FLAGS = Object.freeze({
 });
 var SUMMARY_MAX_CHARS = 4e3;
 var STDERR_TAIL_MAX_CHARS = 1500;
+var DEFAULT_WAIT_MS = 6e4;
+var RECENT_EVENTS_LIMIT = 20;
+var MAX_COMPLETED_TASKS = 20;
 var STDIN_PROMPT_THRESHOLD = 24e3;
+var WAIT_TIMEOUT_SENTINEL = Symbol("wait_timeout");
 var activeTasks = /* @__PURE__ */ new Map();
+var completedTasks = /* @__PURE__ */ new Map();
+function recordCompletedTask(result) {
+  if (!result || !result.task_id) {
+    return;
+  }
+  completedTasks.set(result.task_id, result);
+  while (completedTasks.size > MAX_COMPLETED_TASKS) {
+    const oldestKey = completedTasks.keys().next().value;
+    completedTasks.delete(oldestKey);
+  }
+}
+function buildRunningSnapshot(entry) {
+  return {
+    status: "running",
+    task_id: entry.taskId,
+    session_id: entry.getSessionId(),
+    model_used: entry.modelUsed,
+    effort_used: entry.effortUsed,
+    duration_ms: Date.now() - entry.startedAt,
+    recent_events: [...entry.recentEvents],
+    summary: "",
+    changed_files: [],
+    log_file: entry.logFile,
+    error: null,
+    hint: "\u4EFB\u52A1\u4ECD\u5728\u540E\u53F0\u8FD0\u884C\u4E2D\u3002\u8BF7\u8C03\u7528 get_cli_task_status \u4F20\u5165 task_id \u7EE7\u7EED\u7B49\u5F85\u7ED3\u679C\uFF0C\u6216\u8C03\u7528 abort_cli_task \u4E2D\u6B62\u4EFB\u52A1\u3002"
+  };
+}
+async function waitForTaskEntry(entry, waitMs, onEvent) {
+  if (entry.finished && entry.finalResult) {
+    return entry.finalResult;
+  }
+  if (typeof onEvent === "function") {
+    entry.listeners.add(onEvent);
+  }
+  let timer = null;
+  try {
+    if (waitMs === 0) {
+      return entry.finished && entry.finalResult ? entry.finalResult : buildRunningSnapshot(entry);
+    }
+    if (typeof waitMs !== "number" || !Number.isFinite(waitMs) || waitMs < 0) {
+      return await entry.donePromise;
+    }
+    const winner = await Promise.race([
+      entry.donePromise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(WAIT_TIMEOUT_SENTINEL), waitMs);
+      })
+    ]);
+    if (winner === WAIT_TIMEOUT_SENTINEL) {
+      return entry.finished && entry.finalResult ? entry.finalResult : buildRunningSnapshot(entry);
+    }
+    return winner;
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+    if (typeof onEvent === "function") {
+      entry.listeners.delete(onEvent);
+    }
+  }
+}
 function previewText(text, maxLen = 160) {
   const normalized = String(text ?? "").replace(/\s+/g, " ").trim();
   if (normalized.length <= maxLen) {
@@ -22394,12 +22491,13 @@ async function runCliTask({
   effort = "",
   resumeSessionId = "",
   timeoutMs,
+  waitMs,
   config: config2,
   onEvent
 }) {
   const taskId = generateTaskId();
   const startedAt = Date.now();
-  const secrets = [config2.apiKey];
+  const secrets = config2.apiKey ? [config2.apiKey] : [];
   const explicitModel = typeof model === "string" ? model.trim() : "";
   const effectiveModel = explicitModel || (config2.defaultModel || "").trim();
   const modelUsed = effectiveModel || "cli-default";
@@ -22410,12 +22508,22 @@ async function runCliTask({
   const effectiveTimeoutMs = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : config2.defaultTimeoutMs;
   const logger = createTaskLogger({ workdir, secrets });
   logger.writeStart({ taskId, modelUsed, effortUsed, resumeSessionId: effectiveResume });
+  let capturedSessionId = null;
+  const listeners = /* @__PURE__ */ new Set();
+  if (typeof onEvent === "function") {
+    listeners.add(onEvent);
+  }
+  const recentEvents = [];
   function emitLine(line) {
     const safeLine = redactSecrets(line, secrets);
     logger.writeLine(safeLine);
-    if (typeof onEvent === "function") {
+    recentEvents.push(safeLine);
+    if (recentEvents.length > RECENT_EVENTS_LIMIT) {
+      recentEvents.shift();
+    }
+    for (const listener of [...listeners]) {
       try {
-        onEvent(safeLine);
+        listener(safeLine);
       } catch {
       }
     }
@@ -22424,22 +22532,24 @@ async function runCliTask({
   try {
     resolvedExec = await resolveExecutable(config2.agyBin);
   } catch (err) {
-    const durationMs2 = Date.now() - startedAt;
+    const durationMs = Date.now() - startedAt;
     const message = redactSecrets(`\u89E3\u6790 agy \u53EF\u6267\u884C\u6587\u4EF6\u5931\u8D25: ${err.message}`, secrets);
     emitLine(`[ERROR] ${message}`);
-    logger.writeEnd({ taskId, status: "error", durationMs: durationMs2, sessionId: null });
-    return {
+    logger.writeEnd({ taskId, status: "error", durationMs, sessionId: null });
+    const errResult = {
       status: "error",
       task_id: taskId,
       session_id: null,
       model_used: modelUsed,
       effort_used: effortUsed,
-      duration_ms: durationMs2,
+      duration_ms: durationMs,
       summary: "",
       changed_files: await getGitChangedFiles(workdir),
       log_file: logger.logFile,
       error: message
     };
+    recordCompletedTask(errResult);
+    return errResult;
   }
   const useStdin = resolvedExec.viaCmdFallback || task.length > STDIN_PROMPT_THRESHOLD;
   const cliArgs = buildCliArgs({
@@ -22452,12 +22562,16 @@ async function runCliTask({
     extraArgs: config2.extraArgs,
     useStdin
   });
-  const childEnv = {
-    ...process.env,
-    GEMINI_API_KEY: config2.apiKey,
-    GOOGLE_GEMINI_BASE_URL: config2.baseUrl
-  };
-  delete childEnv.GOOGLE_API_KEY;
+  const childEnv = { ...process.env };
+  if (config2.apiKey) {
+    childEnv.GEMINI_API_KEY = config2.apiKey;
+  }
+  if (config2.baseUrl) {
+    childEnv.GOOGLE_GEMINI_BASE_URL = config2.baseUrl;
+  }
+  if (config2.apiKey || config2.baseUrl) {
+    delete childEnv.GOOGLE_API_KEY;
+  }
   const child = spawn(resolvedExec.command, [...resolvedExec.prefixArgs, ...cliArgs], {
     cwd: workdir,
     env: childEnv,
@@ -22468,9 +22582,20 @@ async function runCliTask({
   const taskState = {
     taskId,
     child,
+    workdir,
+    startedAt,
+    modelUsed,
+    effortUsed,
+    logFile: logger.logFile,
+    getSessionId: () => capturedSessionId,
+    recentEvents,
+    listeners,
     aborted: false,
     timedOut: false,
-    killPromise: null
+    killPromise: null,
+    finished: false,
+    finalResult: null,
+    donePromise: null
   };
   activeTasks.set(taskId, taskState);
   if (child.stdin) {
@@ -22481,7 +22606,6 @@ async function runCliTask({
     }
     child.stdin.end();
   }
-  let capturedSessionId = null;
   let finalResponse = null;
   let streamErrorText = null;
   let stderrTail = "";
@@ -22534,7 +22658,7 @@ async function runCliTask({
     });
     stderrRl.on("close", resolve);
   });
-  const exitInfo = await new Promise((resolve) => {
+  const exitPromise = new Promise((resolve) => {
     child.on("error", (err) => {
       spawnError = err;
       resolve({ code: null, signal: null });
@@ -22543,75 +22667,110 @@ async function runCliTask({
       resolve({ code, signal });
     });
   });
-  await Promise.all([stdoutDone, stderrDone]);
-  if (timeoutHandle) {
-    clearTimeout(timeoutHandle);
-  }
-  if (taskState.killPromise) {
-    await taskState.killPromise;
-  }
-  activeTasks.delete(taskId);
-  const durationMs = Date.now() - startedAt;
-  let status = "success";
-  if (taskState.aborted) {
-    status = "aborted";
-  } else if (taskState.timedOut) {
-    status = "timeout";
-  } else if (spawnError || exitInfo.code !== 0 || streamErrorText) {
-    status = "error";
-  }
-  let rawSummary = "";
-  if (typeof finalResponse === "string" && finalResponse.length > 0) {
-    rawSummary = finalResponse;
-  } else if (assistantDeltas.length > 0) {
-    rawSummary = assistantDeltas.join("");
-  } else if (plainTextLines.length > 0) {
-    rawSummary = plainTextLines.join("\n");
-  }
-  let summary = redactSecrets(rawSummary.trim(), secrets);
-  if (summary.length > SUMMARY_MAX_CHARS) {
-    summary = `${summary.slice(0, SUMMARY_MAX_CHARS)}
+  taskState.donePromise = (async () => {
+    const exitInfo = await exitPromise;
+    await Promise.all([stdoutDone, stderrDone]);
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
+    }
+    if (taskState.killPromise) {
+      await taskState.killPromise;
+    }
+    const durationMs = Date.now() - startedAt;
+    let status = "success";
+    if (taskState.aborted) {
+      status = "aborted";
+    } else if (taskState.timedOut) {
+      status = "timeout";
+    } else if (spawnError || exitInfo.code !== 0 || streamErrorText) {
+      status = "error";
+    }
+    let rawSummary = "";
+    if (typeof finalResponse === "string" && finalResponse.length > 0) {
+      rawSummary = finalResponse;
+    } else if (assistantDeltas.length > 0) {
+      rawSummary = assistantDeltas.join("");
+    } else if (plainTextLines.length > 0) {
+      rawSummary = plainTextLines.join("\n");
+    }
+    let summary = redactSecrets(rawSummary.trim(), secrets);
+    if (summary.length > SUMMARY_MAX_CHARS) {
+      summary = `${summary.slice(0, SUMMARY_MAX_CHARS)}
 
 [\u8F93\u51FA\u5DF2\u622A\u65AD\uFF0C\u8D85\u8FC7 ${SUMMARY_MAX_CHARS} \u5B57\u7B26\uFF0C\u5B8C\u6574\u65E5\u5FD7\u89C1: ${logger.logFile}]`;
-  }
-  let errorMessage = null;
-  if (status === "aborted") {
-    errorMessage = "\u4EFB\u52A1\u5DF2\u88AB\u624B\u52A8\u4E2D\u6B62 (abort_cli_task)\u3002";
-  } else if (status === "timeout") {
-    errorMessage = `\u4EFB\u52A1\u6267\u884C\u8D85\u65F6 (${effectiveTimeoutMs}ms)\uFF0C\u5DF2\u5F3A\u5236\u7EC8\u6B62\u8FDB\u7A0B\u6811\u3002`;
-  } else if (status === "error") {
-    const parts = [];
-    if (spawnError) {
-      parts.push(`\u542F\u52A8 agy CLI \u5931\u8D25: ${spawnError.message}`);
-    } else if (exitInfo.code !== 0 && exitInfo.code !== null) {
-      parts.push(`agy CLI \u9000\u51FA\u7801: ${exitInfo.code}`);
     }
-    if (streamErrorText) {
-      parts.push(streamErrorText);
-    }
-    if (stderrTail) {
-      parts.push(`STDERR:
+    let errorMessage = null;
+    if (status === "aborted") {
+      errorMessage = "\u4EFB\u52A1\u5DF2\u88AB\u624B\u52A8\u4E2D\u6B62 (abort_cli_task)\u3002";
+    } else if (status === "timeout") {
+      errorMessage = `\u4EFB\u52A1\u6267\u884C\u8D85\u65F6 (${effectiveTimeoutMs}ms)\uFF0C\u5DF2\u5F3A\u5236\u7EC8\u6B62\u8FDB\u7A0B\u6811\u3002`;
+    } else if (status === "error") {
+      const parts = [];
+      if (spawnError) {
+        parts.push(`\u542F\u52A8 agy CLI \u5931\u8D25: ${spawnError.message}`);
+      } else if (exitInfo.code !== 0 && exitInfo.code !== null) {
+        parts.push(`agy CLI \u9000\u51FA\u7801: ${exitInfo.code}`);
+      }
+      if (streamErrorText) {
+        parts.push(streamErrorText);
+      }
+      if (stderrTail) {
+        parts.push(`STDERR:
 ${stderrTail}`);
+      }
+      let combinedErr = parts.join("\n") || "agy CLI \u6267\u884C\u5931\u8D25\u3002";
+      if (effectiveResume && /(resume|conversation|session|unknown flag|unrecognized|invalid|not found|unsupported)/i.test(combinedErr)) {
+        combinedErr += "\n\u63D0\u793A: \u5F53\u524D agy CLI \u53EF\u80FD\u4E0D\u652F\u6301\u65E0\u5934\u6A21\u5F0F\u4E0B\u7684\u4F1A\u8BDD\u6062\u590D\u6216\u8BE5 session_id \u5DF2\u5931\u6548\uFF0C\u8BF7\u79FB\u9664 resume_session_id \u540E\u4F5C\u4E3A\u65B0\u4EFB\u52A1\u91CD\u8BD5\u3002";
+      }
+      errorMessage = redactSecrets(combinedErr, secrets);
     }
-    let combinedErr = parts.join("\n") || "agy CLI \u6267\u884C\u5931\u8D25\u3002";
-    if (effectiveResume && /(resume|conversation|session|unknown flag|unrecognized|invalid|not found|unsupported)/i.test(combinedErr)) {
-      combinedErr += "\n\u63D0\u793A: \u5F53\u524D agy CLI \u53EF\u80FD\u4E0D\u652F\u6301\u65E0\u5934\u6A21\u5F0F\u4E0B\u7684\u4F1A\u8BDD\u6062\u590D\u6216\u8BE5 session_id \u5DF2\u5931\u6548\uFF0C\u8BF7\u79FB\u9664 resume_session_id \u540E\u4F5C\u4E3A\u65B0\u4EFB\u52A1\u91CD\u8BD5\u3002";
+    logger.writeEnd({ taskId, status, durationMs, sessionId: capturedSessionId });
+    const changedFiles = await getGitChangedFiles(workdir);
+    const finalResult = {
+      status,
+      task_id: taskId,
+      session_id: capturedSessionId,
+      model_used: modelUsed,
+      effort_used: effortUsed,
+      duration_ms: durationMs,
+      summary,
+      changed_files: changedFiles,
+      log_file: logger.logFile,
+      error: errorMessage
+    };
+    taskState.finished = true;
+    taskState.finalResult = finalResult;
+    recordCompletedTask(finalResult);
+    activeTasks.delete(taskId);
+    return finalResult;
+  })();
+  return await waitForTaskEntry(taskState, waitMs, onEvent);
+}
+async function getCliTaskStatus({ taskId, waitMs = DEFAULT_WAIT_MS, onEvent } = {}) {
+  let resolvedId = typeof taskId === "string" ? taskId.trim() : "";
+  if (!resolvedId) {
+    if (activeTasks.size === 1) {
+      resolvedId = activeTasks.keys().next().value;
+    } else {
+      return {
+        status: activeTasks.size > 0 ? "running" : "idle",
+        active_task_ids: [...activeTasks.keys()],
+        recent_completed_task_ids: [...completedTasks.keys()],
+        message: activeTasks.size > 0 ? `\u5F53\u524D\u6709 ${activeTasks.size} \u4E2A\u8FD0\u884C\u4E2D\u4EFB\u52A1\uFF0C\u8BF7\u4F20\u5165 task_id \u67E5\u8BE2\u3002` : "\u5F53\u524D\u6CA1\u6709\u8FD0\u884C\u4E2D\u7684 CLI \u4EFB\u52A1\u3002"
+      };
     }
-    errorMessage = redactSecrets(combinedErr, secrets);
   }
-  logger.writeEnd({ taskId, status, durationMs, sessionId: capturedSessionId });
-  const changedFiles = await getGitChangedFiles(workdir);
+  if (completedTasks.has(resolvedId)) {
+    return completedTasks.get(resolvedId);
+  }
+  const entry = activeTasks.get(resolvedId);
+  if (entry) {
+    return await waitForTaskEntry(entry, waitMs, onEvent);
+  }
   return {
-    status,
-    task_id: taskId,
-    session_id: capturedSessionId,
-    model_used: modelUsed,
-    effort_used: effortUsed,
-    duration_ms: durationMs,
-    summary,
-    changed_files: changedFiles,
-    log_file: logger.logFile,
-    error: errorMessage
+    status: "not_found",
+    task_id: resolvedId,
+    error: `\u672A\u627E\u5230\u4EFB\u52A1: ${resolvedId}`
   };
 }
 async function abortCliTask(taskId) {
@@ -22658,6 +22817,68 @@ async function abortAllCliTasks() {
 
 // src/index.js
 var PROGRESS_THROTTLE_MS = 1500;
+var HEARTBEAT_INTERVAL_MS = 1e4;
+function createEventBridge({ server, extra, label }) {
+  const startedAt = Date.now();
+  const progressToken = extra?._meta?.progressToken;
+  let lastActivityAt = startedAt;
+  let lastProgressAt = 0;
+  let progressStep = 0;
+  function send(message, forceProgress = false) {
+    try {
+      Promise.resolve(
+        server.sendLoggingMessage({
+          level: "info",
+          logger: "agy-worker",
+          data: message
+        })
+      ).catch(() => {
+      });
+    } catch {
+    }
+    if (progressToken !== void 0 && typeof extra?.sendNotification === "function") {
+      const now = Date.now();
+      if (forceProgress || now - lastProgressAt >= PROGRESS_THROTTLE_MS) {
+        lastProgressAt = now;
+        progressStep += 1;
+        try {
+          Promise.resolve(
+            extra.sendNotification({
+              method: "notifications/progress",
+              params: {
+                progressToken,
+                progress: progressStep,
+                message
+              }
+            })
+          ).catch(() => {
+          });
+        } catch {
+        }
+      }
+    }
+  }
+  const heartbeatTimer = setInterval(() => {
+    const now = Date.now();
+    if (now - lastActivityAt >= HEARTBEAT_INTERVAL_MS) {
+      lastActivityAt = now;
+      const elapsedSec = Math.floor((now - startedAt) / 1e3);
+      send(`[HEARTBEAT] ${label} running (${elapsedSec}s elapsed)...`, true);
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  if (typeof heartbeatTimer.unref === "function") {
+    heartbeatTimer.unref();
+  }
+  return {
+    onEvent(formattedLine) {
+      lastActivityAt = Date.now();
+      send(formattedLine, false);
+    },
+    stop() {
+      clearInterval(heartbeatTimer);
+    }
+  };
+}
 function toTextResult(payload) {
   return {
     content: [
@@ -22704,10 +22925,13 @@ function createWorkerServer() {
         model: external_exports.string().optional().describe("\u53EF\u9009\u3002\u6307\u5B9A\u672C\u6B21\u6267\u884C\u4F7F\u7528\u7684\u6A21\u578B\u540D\u79F0\uFF1B\u4E0D\u4F20\u5219\u9ED8\u8BA4\u4F7F\u7528\u63D2\u4EF6\u914D\u7F6E\u6216 CLI \u914D\u7F6E\u7684\u6A21\u578B\u3002"),
         effort: external_exports.enum([...VALID_EFFORTS]).optional().describe("\u53EF\u9009\u3002\u6307\u5B9A\u672C\u6B21\u6267\u884C\u7684\u63A8\u7406\u7B49\u7EA7\uFF08low/medium/high/xhigh/max\uFF09\uFF1B\u4E0D\u4F20\u5219\u7EE7\u627F\u63D2\u4EF6\u9ED8\u8BA4\u63A8\u7406\u7B49\u7EA7\u6216 CLI \u9ED8\u8BA4\u914D\u7F6E\u3002"),
         resume_session_id: external_exports.string().optional().describe("\u53EF\u9009\u3002\u7528\u4E8E\u8FD4\u5DE5\u7EED\u4F20\uFF1A\u4F20\u5165\u4E0A\u6B21 delegate_to_cli \u8FD4\u56DE\u7684 session_id\uFF0C\u5728\u539F\u4E0A\u4E0B\u6587\u4E2D\u7EE7\u7EED\u4FEE\u6539\u3002"),
-        timeout_ms: external_exports.number().positive().optional().describe("\u53EF\u9009\u3002\u8D85\u65F6\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9ED8\u8BA4\u8BFB\u53D6 worker-env.json \u4E2D\u7684 defaultTimeoutMs\uFF08\u901A\u5E38 300000\uFF09\u3002")
+        timeout_ms: external_exports.number().positive().optional().describe("\u53EF\u9009\u3002\u5B50\u8FDB\u7A0B\u603B\u8D85\u65F6\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9ED8\u8BA4\u8BFB\u53D6 worker-env.json \u4E2D\u7684 defaultTimeoutMs\uFF08\u901A\u5E38 300000\uFF09\u3002"),
+        wait_ms: external_exports.number().int().min(0).optional().describe(
+          "\u53EF\u9009\u3002\u672C\u6B21\u8C03\u7528\u6700\u591A\u7B49\u5F85\u7684\u6BEB\u79D2\u6570\uFF08\u9ED8\u8BA4 60000\uFF0C\u9632\u6B62\u957F\u4EFB\u52A1\u8D85\u8FC7 100 \u79D2\u89E6\u53D1\u65AD\u8FDE\uFF09\u3002\u82E5\u5230\u671F\u4ECD\u672A\u5B8C\u6210\u5C06\u8FD4\u56DE status='running' \u4E0E task_id\uFF0C\u968F\u540E\u8C03\u7528 get_cli_task_status \u7EE7\u7EED\u7B49\u5F85\uFF1B\u4F20 0 \u7ACB\u5373\u5F02\u6B65\u8FD4\u56DE\u3002"
+        )
       }
     },
-    async ({ task, workdir, model, effort, resume_session_id, timeout_ms }, extra) => {
+    async ({ task, workdir, model, effort, resume_session_id, timeout_ms, wait_ms }, extra) => {
       if (!path4.isAbsolute(workdir)) {
         return toTextResult(
           buildErrorResult({
@@ -22750,54 +22974,50 @@ function createWorkerServer() {
           })
         );
       }
-      const progressToken = extra?._meta?.progressToken;
-      let lastProgressAt = 0;
-      let progressStep = 0;
-      const onEvent = (formattedLine) => {
-        try {
-          Promise.resolve(
-            server.sendLoggingMessage({
-              level: "info",
-              logger: "agy-worker",
-              data: formattedLine
-            })
-          ).catch(() => {
-          });
-        } catch {
-        }
-        if (progressToken !== void 0 && typeof extra?.sendNotification === "function") {
-          const now = Date.now();
-          if (now - lastProgressAt >= PROGRESS_THROTTLE_MS) {
-            lastProgressAt = now;
-            progressStep += 1;
-            try {
-              Promise.resolve(
-                extra.sendNotification({
-                  method: "notifications/progress",
-                  params: {
-                    progressToken,
-                    progress: progressStep,
-                    message: formattedLine
-                  }
-                })
-              ).catch(() => {
-              });
-            } catch {
-            }
-          }
-        }
-      };
-      const result = await runCliTask({
-        task,
-        workdir,
-        model,
-        effort,
-        resumeSessionId: resume_session_id,
-        timeoutMs: timeout_ms,
-        config: config2,
-        onEvent
+      const bridge = createEventBridge({ server, extra, label: "delegate_to_cli" });
+      try {
+        const result = await runCliTask({
+          task,
+          workdir,
+          model,
+          effort,
+          resumeSessionId: resume_session_id,
+          timeoutMs: timeout_ms,
+          waitMs: wait_ms ?? DEFAULT_WAIT_MS,
+          config: config2,
+          onEvent: bridge.onEvent
+        });
+        return toTextResult(result);
+      } finally {
+        bridge.stop();
+      }
+    }
+  );
+  server.registerTool(
+    "get_cli_task_status",
+    {
+      description: "\u67E5\u8BE2\u6216\u7EE7\u7EED\u7B49\u5F85\u540E\u53F0\u8FD0\u884C\u4E2D\u7684 agy CLI \u5B50\u4EFB\u52A1\uFF1B\u82E5\u4EFB\u52A1\u5DF2\u7ED3\u675F\u5219\u7ACB\u5373\u8FD4\u56DE\u5B8C\u6574\u7ED3\u679C\u3002",
+      inputSchema: {
+        task_id: external_exports.string().optional().describe("\u8981\u67E5\u8BE2\u6216\u7EE7\u7EED\u7B49\u5F85\u7684 task_id\uFF1B\u82E5\u4E0D\u4F20\u4E14\u5F53\u524D\u4EC5\u6709 1 \u4E2A\u8FD0\u884C\u4E2D\u4EFB\u52A1\u5219\u81EA\u52A8\u67E5\u8BE2\u8BE5\u4EFB\u52A1\u3002"),
+        wait_ms: external_exports.number().int().min(0).optional().describe("\u53EF\u9009\u3002\u672C\u6B21\u6700\u591A\u7B49\u5F85\u7684\u6BEB\u79D2\u6570\uFF08\u9ED8\u8BA4 60000\uFF09\uFF1B\u4F20 0 \u8868\u793A\u7ACB\u5373\u8FD4\u56DE\u5F53\u524D\u5FEB\u7167\u800C\u4E0D\u7B49\u5F85\u3002")
+      }
+    },
+    async ({ task_id, wait_ms }, extra) => {
+      const bridge = createEventBridge({
+        server,
+        extra,
+        label: task_id ? `task ${task_id}` : "get_cli_task_status"
       });
-      return toTextResult(result);
+      try {
+        const result = await getCliTaskStatus({
+          taskId: task_id,
+          waitMs: wait_ms ?? DEFAULT_WAIT_MS,
+          onEvent: bridge.onEvent
+        });
+        return toTextResult(result);
+      } finally {
+        bridge.stop();
+      }
     }
   );
   server.registerTool(

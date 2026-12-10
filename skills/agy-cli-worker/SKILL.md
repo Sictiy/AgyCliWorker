@@ -20,8 +20,9 @@ description: >-
 1. **必填参数清晰完整**：
    - `workdir`：必须传入目标工作区的绝对路径（例如 `D:\WorkSpaceLocal\MyProject`）。
    - `task`：必须自包含，明确列出目标文件路径、修改要求、约束条件与验收标准；不要假设 Worker 能看到当前主对话历史。
-2. **严格串行派发**：
-   - 同一工作区内必须**串行**调用 `delegate_to_cli`——等待上一个 `delegate_to_cli` 返回结果并确认后，再发起下一个任务，避免并发改写同一份代码造成冲突。
+2. **严格串行派发与长任务分段等待**：
+   - 同一工作区内必须**串行**调用 `delegate_to_cli`——等待上一个任务真正完成后再发起下一个任务，避免并发改写同一份代码造成冲突。
+   - 为避免长任务超过 100 秒触发断连，`delegate_to_cli` 默认单次最多等待 `60000ms`（可通过 `wait_ms` 调整）。若返回 `status: "running"`，说明 `agy` CLI 仍在后台正常执行；此时**必须持续调用 `get_cli_task_status`**（传入 `task_id`）分段等待直至返回最终状态（`success` / `error` / `timeout` / `aborted`），不要重复调用 `delegate_to_cli` 重派任务。
 3. **超时与失控中断**：
    - 复杂大任务可按需传入 `timeout_ms`（默认读取 `worker-env.json` 中的 `defaultTimeoutMs`）。
    - 若任务长时间卡住或明显偏离方向，立即调用 `abort_cli_task`（传入 `task_id` 或留空终止全部运行中任务）强制清理子进程树。
