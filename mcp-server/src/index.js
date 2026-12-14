@@ -120,11 +120,11 @@ export function createWorkerServer() {
     {
       description: "将具体编码、重构或单测任务委派给本地 agy CLI（BYOK 模式）执行，并返回精简结果与变更文件列表。",
       inputSchema: {
-        task: z.string().min(1).describe("清晰、完整的子任务指令，包含目标文件路径、修改要求与验收标准。"),
-        workdir: z.string().min(1).describe("目标工作区的绝对路径。CLI 将在该目录下执行。"),
+        task: z.string().describe("清晰、完整的子任务指令，包含目标文件路径、修改要求与验收标准。"),
+        workdir: z.string().describe("目标工作区的绝对路径。CLI 将在该目录下执行。"),
         model: z.string().optional().describe("可选。指定本次执行使用的模型名称；不传则默认使用插件配置或 CLI 配置的模型。"),
         effort: z
-          .enum([...VALID_EFFORTS])
+          .string()
           .optional()
           .describe("可选。指定本次执行的推理等级（low/medium/high/xhigh/max）；不传则继承插件默认推理等级或 CLI 默认配置。"),
         resume_session_id: z
@@ -133,13 +133,12 @@ export function createWorkerServer() {
           .describe("可选。用于返工续传：传入上次 delegate_to_cli 返回的 session_id，在原上下文中继续修改。"),
         timeout_ms: z
           .number()
-          .positive()
+          .int()
           .optional()
           .describe("可选。子进程总超时时间（毫秒），默认读取 worker-env.json 中的 defaultTimeoutMs（通常 300000）。"),
         wait_ms: z
           .number()
           .int()
-          .min(0)
           .optional()
           .describe(
             "可选。本次调用最多等待的毫秒数（默认 60000，防止长任务超过 100 秒触发断连）。若到期仍未完成将返回 status='running' 与 task_id，随后调用 get_cli_task_status 继续等待；传 0 立即异步返回。"
@@ -147,6 +146,57 @@ export function createWorkerServer() {
       },
     },
     async ({ task, workdir, model, effort, resume_session_id, timeout_ms, wait_ms }, extra) => {
+      if (!task || !task.trim()) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: "task 不能为空。",
+          })
+        );
+      }
+
+      if (!workdir || !workdir.trim()) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: "workdir 不能为空，必须提供目标工作区的绝对路径。",
+          })
+        );
+      }
+
+      const normalizedEffort = typeof effort === "string" ? effort.trim().toLowerCase() : "";
+      if (normalizedEffort && !VALID_EFFORTS.includes(normalizedEffort)) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: `effort 仅支持 ${VALID_EFFORTS.join(" / ")}，当前收到: ${effort}`,
+          })
+        );
+      }
+
+      if (timeout_ms !== undefined && timeout_ms < 1) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: `timeout_ms 必须 >= 1，当前收到: ${timeout_ms}`,
+          })
+        );
+      }
+
+      if (wait_ms !== undefined && wait_ms < 0) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: `wait_ms 必须 >= 0，当前收到: ${wait_ms}`,
+          })
+        );
+      }
+
       if (!path.isAbsolute(workdir)) {
         return toTextResult(
           buildErrorResult({

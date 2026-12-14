@@ -569,11 +569,14 @@ export function buildCliArgs({
   resumeSessionId = "",
   autoApprovePermissions = true,
   extraArgs = [],
-  useStdin = false,
+  promptFilePath = "",
 }) {
+  const promptArg = promptFilePath
+    ? `请完整读取并严格执行文件 ${promptFilePath} 中的全部任务指令（该文件为临时任务说明，执行完毕即可，无需修改它）。`
+    : task;
   const args = [
     CLI_FLAGS.print,
-    useStdin ? "请严格按照标准输入中的任务指令执行。" : task,
+    promptArg,
     CLI_FLAGS.outputFormat,
     CLI_FLAGS.outputFormatValue,
   ];
@@ -744,7 +747,15 @@ export async function runCliTask({
     return errResult;
   }
 
-  const useStdin = resolvedExec.viaCmdFallback || task.length > STDIN_PROMPT_THRESHOLD;
+  const usePromptFile = resolvedExec.viaCmdFallback || task.length > STDIN_PROMPT_THRESHOLD;
+  let promptFilePath = "";
+  if (usePromptFile) {
+    const promptDir = path.join(workdir, ".agents");
+    fs.mkdirSync(promptDir, { recursive: true });
+    promptFilePath = path.join(promptDir, `.prompt-${taskId}.md`);
+    fs.writeFileSync(promptFilePath, task, "utf8");
+  }
+
   const cliArgs = buildCliArgs({
     task,
     settingsPath: config.settingsPath,
@@ -753,7 +764,7 @@ export async function runCliTask({
     resumeSessionId: effectiveResume,
     autoApprovePermissions: config.autoApprovePermissions,
     extraArgs: config.extraArgs,
-    useStdin,
+    promptFilePath,
   });
 
   // Strict auth isolation: inject BYOK credentials only in childEnv when configured and strip conflicting GOOGLE_API_KEY.
@@ -798,9 +809,6 @@ export async function runCliTask({
 
   if (child.stdin) {
     child.stdin.on("error", () => {});
-    if (useStdin) {
-      child.stdin.write(task, "utf8");
-    }
     child.stdin.end();
   }
 
@@ -875,94 +883,104 @@ export async function runCliTask({
   });
 
   taskState.donePromise = (async () => {
-    const exitInfo = await exitPromise;
-    await Promise.all([stdoutDone, stderrDone]);
+    try {
+      const exitInfo = await exitPromise;
+      await Promise.all([stdoutDone, stderrDone]);
 
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-    }
-    if (taskState.killPromise) {
-      await taskState.killPromise;
-    }
-
-    const durationMs = Date.now() - startedAt;
-
-    let status = "success";
-    if (taskState.aborted) {
-      status = "aborted";
-    } else if (taskState.timedOut) {
-      status = "timeout";
-    } else if (spawnError || exitInfo.code !== 0 || streamErrorText) {
-      status = "error";
-    }
-
-    let rawSummary = "";
-    if (typeof finalResponse === "string" && finalResponse.length > 0) {
-      rawSummary = finalResponse;
-    } else if (assistantDeltas.length > 0) {
-      rawSummary = assistantDeltas.join("");
-    } else if (plainTextLines.length > 0) {
-      rawSummary = plainTextLines.join("\n");
-    }
-
-    let summary = redactSecrets(rawSummary.trim(), secrets);
-    if (summary.length > SUMMARY_MAX_CHARS) {
-      summary = `${summary.slice(0, SUMMARY_MAX_CHARS)}\n\n[输出已截断，超过 ${SUMMARY_MAX_CHARS} 字符，完整日志见: ${logger.logFile}]`;
-    }
-
-    let errorMessage = null;
-    if (status === "aborted") {
-      errorMessage = "任务已被手动中止 (abort_cli_task)。";
-    } else if (status === "timeout") {
-      errorMessage = `任务执行超时 (${effectiveTimeoutMs}ms)，已强制终止进程树。`;
-    } else if (status === "error") {
-      const parts = [];
-      if (spawnError) {
-        parts.push(`启动 agy CLI 失败: ${spawnError.message}`);
-      } else if (exitInfo.code !== 0 && exitInfo.code !== null) {
-        parts.push(`agy CLI 退出码: ${exitInfo.code}`);
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
       }
-      if (streamErrorText) {
-        parts.push(streamErrorText);
-      }
-      if (stderrTail) {
-        parts.push(`STDERR:\n${stderrTail}`);
-      }
-      let combinedErr = parts.join("\n") || "agy CLI 执行失败。";
-
-      if (
-        effectiveResume &&
-        /(resume|conversation|session|unknown flag|unrecognized|invalid|not found|unsupported)/i.test(combinedErr)
-      ) {
-        combinedErr +=
-          "\n提示: 当前 agy CLI 可能不支持无头模式下的会话恢复或该 session_id 已失效，请移除 resume_session_id 后作为新任务重试。";
+      if (taskState.killPromise) {
+        await taskState.killPromise;
       }
 
-      errorMessage = redactSecrets(combinedErr, secrets);
+      const durationMs = Date.now() - startedAt;
+
+      let status = "success";
+      if (taskState.aborted) {
+        status = "aborted";
+      } else if (taskState.timedOut) {
+        status = "timeout";
+      } else if (spawnError || exitInfo.code !== 0 || streamErrorText) {
+        status = "error";
+      }
+
+      let rawSummary = "";
+      if (typeof finalResponse === "string" && finalResponse.length > 0) {
+        rawSummary = finalResponse;
+      } else if (assistantDeltas.length > 0) {
+        rawSummary = assistantDeltas.join("");
+      } else if (plainTextLines.length > 0) {
+        rawSummary = plainTextLines.join("\n");
+      }
+
+      let summary = redactSecrets(rawSummary.trim(), secrets);
+      if (summary.length > SUMMARY_MAX_CHARS) {
+        summary = `${summary.slice(0, SUMMARY_MAX_CHARS)}\n\n[输出已截断，超过 ${SUMMARY_MAX_CHARS} 字符，完整日志见: ${logger.logFile}]`;
+      }
+
+      let errorMessage = null;
+      if (status === "aborted") {
+        errorMessage = "任务已被手动中止 (abort_cli_task)。";
+      } else if (status === "timeout") {
+        errorMessage = `任务执行超时 (${effectiveTimeoutMs}ms)，已强制终止进程树。`;
+      } else if (status === "error") {
+        const parts = [];
+        if (spawnError) {
+          parts.push(`启动 agy CLI 失败: ${spawnError.message}`);
+        } else if (exitInfo.code !== 0 && exitInfo.code !== null) {
+          parts.push(`agy CLI 退出码: ${exitInfo.code}`);
+        }
+        if (streamErrorText) {
+          parts.push(streamErrorText);
+        }
+        if (stderrTail) {
+          parts.push(`STDERR:\n${stderrTail}`);
+        }
+        let combinedErr = parts.join("\n") || "agy CLI 执行失败。";
+
+        if (
+          effectiveResume &&
+          /(resume|conversation|session|unknown flag|unrecognized|invalid|not found|unsupported)/i.test(combinedErr)
+        ) {
+          combinedErr +=
+            "\n提示: 当前 agy CLI 可能不支持无头模式下的会话恢复或该 session_id 已失效，请移除 resume_session_id 后作为新任务重试。";
+        }
+
+        errorMessage = redactSecrets(combinedErr, secrets);
+      }
+
+      logger.writeEnd({ taskId, status, durationMs, sessionId: capturedSessionId });
+
+      const changedFiles = await getGitChangedFiles(workdir);
+
+      const finalResult = {
+        status,
+        task_id: taskId,
+        session_id: capturedSessionId,
+        model_used: modelUsed,
+        effort_used: effortUsed,
+        duration_ms: durationMs,
+        summary,
+        changed_files: changedFiles,
+        log_file: logger.logFile,
+        error: errorMessage,
+      };
+
+      taskState.finished = true;
+      taskState.finalResult = finalResult;
+      recordCompletedTask(finalResult);
+      activeTasks.delete(taskId);
+      return finalResult;
+    } finally {
+      if (promptFilePath) {
+        try {
+          fs.rmSync(promptFilePath, { force: true });
+        } catch {
+          // Ignore temp prompt cleanup failures.
+        }
+      }
     }
-
-    logger.writeEnd({ taskId, status, durationMs, sessionId: capturedSessionId });
-
-    const changedFiles = await getGitChangedFiles(workdir);
-
-    const finalResult = {
-      status,
-      task_id: taskId,
-      session_id: capturedSessionId,
-      model_used: modelUsed,
-      effort_used: effortUsed,
-      duration_ms: durationMs,
-      summary,
-      changed_files: changedFiles,
-      log_file: logger.logFile,
-      error: errorMessage,
-    };
-
-    taskState.finished = true;
-    taskState.finalResult = finalResult;
-    recordCompletedTask(finalResult);
-    activeTasks.delete(taskId);
-    return finalResult;
   })();
 
   return await waitForTaskEntry(taskState, waitMs, onEvent);

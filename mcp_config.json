@@ -6,17 +6,6 @@
         "${PLUGIN_ROOT}/mcp-server/dist/index.mjs"
       ],
       "timeoutSeconds": -1,
-      "tools": {
-        "delegate_to_cli": {
-          "eager": true
-        },
-        "get_cli_task_status": {
-          "eager": true
-        },
-        "abort_cli_task": {
-          "eager": true
-        }
-      },
       "env": {
         "AGY_WORKER_API_KEY": "${AGY_WORKER_API_KEY}",
         "AGY_WORKER_BASE_URL": "${AGY_WORKER_BASE_URL}",

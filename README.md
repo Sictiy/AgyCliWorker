@@ -62,7 +62,7 @@ Get-Content .agents\agy-live.log -Wait -Tail 30
 
 - **分段等待与断点续查**：`delegate_to_cli` 默认单次最多等待 `60000ms`（60 秒）；若任务仍在执行，会安全返回 `status: "running"` 与 `task_id`（后台子进程继续运行不中断），主 Agent 自动调用 `get_cli_task_status` 续等直至完成。
 - **10 秒保活心跳**：等待期间若连续 10 秒没有 CLI 输出，MCP Server 会主动发送 `[HEARTBEAT]` 日志与 `notifications/progress` 进度通知保活。
-- **不限工具调用上限**：`mcp_config.json` 已配置 `"timeoutSeconds": -1` 并启用三工具 `eager` 预加载，总耗时仅由 `timeout_ms`（默认 300000ms）控制。
+- **不限工具调用上限**：`mcp_config.json` 已配置 `"timeoutSeconds": -1`，总耗时仅由 `timeout_ms`（默认 300000ms）控制。
 
 ### 默认开启的 Subagent 拦截 Hook
 

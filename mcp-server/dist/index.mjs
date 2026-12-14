@@ -22403,11 +22403,12 @@ function buildCliArgs({
   resumeSessionId = "",
   autoApprovePermissions = true,
   extraArgs = [],
-  useStdin = false
+  promptFilePath = ""
 }) {
+  const promptArg = promptFilePath ? `\u8BF7\u5B8C\u6574\u8BFB\u53D6\u5E76\u4E25\u683C\u6267\u884C\u6587\u4EF6 ${promptFilePath} \u4E2D\u7684\u5168\u90E8\u4EFB\u52A1\u6307\u4EE4\uFF08\u8BE5\u6587\u4EF6\u4E3A\u4E34\u65F6\u4EFB\u52A1\u8BF4\u660E\uFF0C\u6267\u884C\u5B8C\u6BD5\u5373\u53EF\uFF0C\u65E0\u9700\u4FEE\u6539\u5B83\uFF09\u3002` : task;
   const args = [
     CLI_FLAGS.print,
-    useStdin ? "\u8BF7\u4E25\u683C\u6309\u7167\u6807\u51C6\u8F93\u5165\u4E2D\u7684\u4EFB\u52A1\u6307\u4EE4\u6267\u884C\u3002" : task,
+    promptArg,
     CLI_FLAGS.outputFormat,
     CLI_FLAGS.outputFormatValue
   ];
@@ -22551,7 +22552,14 @@ async function runCliTask({
     recordCompletedTask(errResult);
     return errResult;
   }
-  const useStdin = resolvedExec.viaCmdFallback || task.length > STDIN_PROMPT_THRESHOLD;
+  const usePromptFile = resolvedExec.viaCmdFallback || task.length > STDIN_PROMPT_THRESHOLD;
+  let promptFilePath = "";
+  if (usePromptFile) {
+    const promptDir = path3.join(workdir, ".agents");
+    fs3.mkdirSync(promptDir, { recursive: true });
+    promptFilePath = path3.join(promptDir, `.prompt-${taskId}.md`);
+    fs3.writeFileSync(promptFilePath, task, "utf8");
+  }
   const cliArgs = buildCliArgs({
     task,
     settingsPath: config2.settingsPath,
@@ -22560,7 +22568,7 @@ async function runCliTask({
     resumeSessionId: effectiveResume,
     autoApprovePermissions: config2.autoApprovePermissions,
     extraArgs: config2.extraArgs,
-    useStdin
+    promptFilePath
   });
   const childEnv = { ...process.env };
   if (config2.apiKey) {
@@ -22601,9 +22609,6 @@ async function runCliTask({
   if (child.stdin) {
     child.stdin.on("error", () => {
     });
-    if (useStdin) {
-      child.stdin.write(task, "utf8");
-    }
     child.stdin.end();
   }
   let finalResponse = null;
@@ -22668,81 +22673,90 @@ async function runCliTask({
     });
   });
   taskState.donePromise = (async () => {
-    const exitInfo = await exitPromise;
-    await Promise.all([stdoutDone, stderrDone]);
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-    }
-    if (taskState.killPromise) {
-      await taskState.killPromise;
-    }
-    const durationMs = Date.now() - startedAt;
-    let status = "success";
-    if (taskState.aborted) {
-      status = "aborted";
-    } else if (taskState.timedOut) {
-      status = "timeout";
-    } else if (spawnError || exitInfo.code !== 0 || streamErrorText) {
-      status = "error";
-    }
-    let rawSummary = "";
-    if (typeof finalResponse === "string" && finalResponse.length > 0) {
-      rawSummary = finalResponse;
-    } else if (assistantDeltas.length > 0) {
-      rawSummary = assistantDeltas.join("");
-    } else if (plainTextLines.length > 0) {
-      rawSummary = plainTextLines.join("\n");
-    }
-    let summary = redactSecrets(rawSummary.trim(), secrets);
-    if (summary.length > SUMMARY_MAX_CHARS) {
-      summary = `${summary.slice(0, SUMMARY_MAX_CHARS)}
+    try {
+      const exitInfo = await exitPromise;
+      await Promise.all([stdoutDone, stderrDone]);
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
+      if (taskState.killPromise) {
+        await taskState.killPromise;
+      }
+      const durationMs = Date.now() - startedAt;
+      let status = "success";
+      if (taskState.aborted) {
+        status = "aborted";
+      } else if (taskState.timedOut) {
+        status = "timeout";
+      } else if (spawnError || exitInfo.code !== 0 || streamErrorText) {
+        status = "error";
+      }
+      let rawSummary = "";
+      if (typeof finalResponse === "string" && finalResponse.length > 0) {
+        rawSummary = finalResponse;
+      } else if (assistantDeltas.length > 0) {
+        rawSummary = assistantDeltas.join("");
+      } else if (plainTextLines.length > 0) {
+        rawSummary = plainTextLines.join("\n");
+      }
+      let summary = redactSecrets(rawSummary.trim(), secrets);
+      if (summary.length > SUMMARY_MAX_CHARS) {
+        summary = `${summary.slice(0, SUMMARY_MAX_CHARS)}
 
 [\u8F93\u51FA\u5DF2\u622A\u65AD\uFF0C\u8D85\u8FC7 ${SUMMARY_MAX_CHARS} \u5B57\u7B26\uFF0C\u5B8C\u6574\u65E5\u5FD7\u89C1: ${logger.logFile}]`;
-    }
-    let errorMessage = null;
-    if (status === "aborted") {
-      errorMessage = "\u4EFB\u52A1\u5DF2\u88AB\u624B\u52A8\u4E2D\u6B62 (abort_cli_task)\u3002";
-    } else if (status === "timeout") {
-      errorMessage = `\u4EFB\u52A1\u6267\u884C\u8D85\u65F6 (${effectiveTimeoutMs}ms)\uFF0C\u5DF2\u5F3A\u5236\u7EC8\u6B62\u8FDB\u7A0B\u6811\u3002`;
-    } else if (status === "error") {
-      const parts = [];
-      if (spawnError) {
-        parts.push(`\u542F\u52A8 agy CLI \u5931\u8D25: ${spawnError.message}`);
-      } else if (exitInfo.code !== 0 && exitInfo.code !== null) {
-        parts.push(`agy CLI \u9000\u51FA\u7801: ${exitInfo.code}`);
       }
-      if (streamErrorText) {
-        parts.push(streamErrorText);
-      }
-      if (stderrTail) {
-        parts.push(`STDERR:
+      let errorMessage = null;
+      if (status === "aborted") {
+        errorMessage = "\u4EFB\u52A1\u5DF2\u88AB\u624B\u52A8\u4E2D\u6B62 (abort_cli_task)\u3002";
+      } else if (status === "timeout") {
+        errorMessage = `\u4EFB\u52A1\u6267\u884C\u8D85\u65F6 (${effectiveTimeoutMs}ms)\uFF0C\u5DF2\u5F3A\u5236\u7EC8\u6B62\u8FDB\u7A0B\u6811\u3002`;
+      } else if (status === "error") {
+        const parts = [];
+        if (spawnError) {
+          parts.push(`\u542F\u52A8 agy CLI \u5931\u8D25: ${spawnError.message}`);
+        } else if (exitInfo.code !== 0 && exitInfo.code !== null) {
+          parts.push(`agy CLI \u9000\u51FA\u7801: ${exitInfo.code}`);
+        }
+        if (streamErrorText) {
+          parts.push(streamErrorText);
+        }
+        if (stderrTail) {
+          parts.push(`STDERR:
 ${stderrTail}`);
+        }
+        let combinedErr = parts.join("\n") || "agy CLI \u6267\u884C\u5931\u8D25\u3002";
+        if (effectiveResume && /(resume|conversation|session|unknown flag|unrecognized|invalid|not found|unsupported)/i.test(combinedErr)) {
+          combinedErr += "\n\u63D0\u793A: \u5F53\u524D agy CLI \u53EF\u80FD\u4E0D\u652F\u6301\u65E0\u5934\u6A21\u5F0F\u4E0B\u7684\u4F1A\u8BDD\u6062\u590D\u6216\u8BE5 session_id \u5DF2\u5931\u6548\uFF0C\u8BF7\u79FB\u9664 resume_session_id \u540E\u4F5C\u4E3A\u65B0\u4EFB\u52A1\u91CD\u8BD5\u3002";
+        }
+        errorMessage = redactSecrets(combinedErr, secrets);
       }
-      let combinedErr = parts.join("\n") || "agy CLI \u6267\u884C\u5931\u8D25\u3002";
-      if (effectiveResume && /(resume|conversation|session|unknown flag|unrecognized|invalid|not found|unsupported)/i.test(combinedErr)) {
-        combinedErr += "\n\u63D0\u793A: \u5F53\u524D agy CLI \u53EF\u80FD\u4E0D\u652F\u6301\u65E0\u5934\u6A21\u5F0F\u4E0B\u7684\u4F1A\u8BDD\u6062\u590D\u6216\u8BE5 session_id \u5DF2\u5931\u6548\uFF0C\u8BF7\u79FB\u9664 resume_session_id \u540E\u4F5C\u4E3A\u65B0\u4EFB\u52A1\u91CD\u8BD5\u3002";
+      logger.writeEnd({ taskId, status, durationMs, sessionId: capturedSessionId });
+      const changedFiles = await getGitChangedFiles(workdir);
+      const finalResult = {
+        status,
+        task_id: taskId,
+        session_id: capturedSessionId,
+        model_used: modelUsed,
+        effort_used: effortUsed,
+        duration_ms: durationMs,
+        summary,
+        changed_files: changedFiles,
+        log_file: logger.logFile,
+        error: errorMessage
+      };
+      taskState.finished = true;
+      taskState.finalResult = finalResult;
+      recordCompletedTask(finalResult);
+      activeTasks.delete(taskId);
+      return finalResult;
+    } finally {
+      if (promptFilePath) {
+        try {
+          fs3.rmSync(promptFilePath, { force: true });
+        } catch {
+        }
       }
-      errorMessage = redactSecrets(combinedErr, secrets);
     }
-    logger.writeEnd({ taskId, status, durationMs, sessionId: capturedSessionId });
-    const changedFiles = await getGitChangedFiles(workdir);
-    const finalResult = {
-      status,
-      task_id: taskId,
-      session_id: capturedSessionId,
-      model_used: modelUsed,
-      effort_used: effortUsed,
-      duration_ms: durationMs,
-      summary,
-      changed_files: changedFiles,
-      log_file: logger.logFile,
-      error: errorMessage
-    };
-    taskState.finished = true;
-    taskState.finalResult = finalResult;
-    recordCompletedTask(finalResult);
-    activeTasks.delete(taskId);
-    return finalResult;
   })();
   return await waitForTaskEntry(taskState, waitMs, onEvent);
 }
@@ -22920,18 +22934,64 @@ function createWorkerServer() {
     {
       description: "\u5C06\u5177\u4F53\u7F16\u7801\u3001\u91CD\u6784\u6216\u5355\u6D4B\u4EFB\u52A1\u59D4\u6D3E\u7ED9\u672C\u5730 agy CLI\uFF08BYOK \u6A21\u5F0F\uFF09\u6267\u884C\uFF0C\u5E76\u8FD4\u56DE\u7CBE\u7B80\u7ED3\u679C\u4E0E\u53D8\u66F4\u6587\u4EF6\u5217\u8868\u3002",
       inputSchema: {
-        task: external_exports.string().min(1).describe("\u6E05\u6670\u3001\u5B8C\u6574\u7684\u5B50\u4EFB\u52A1\u6307\u4EE4\uFF0C\u5305\u542B\u76EE\u6807\u6587\u4EF6\u8DEF\u5F84\u3001\u4FEE\u6539\u8981\u6C42\u4E0E\u9A8C\u6536\u6807\u51C6\u3002"),
-        workdir: external_exports.string().min(1).describe("\u76EE\u6807\u5DE5\u4F5C\u533A\u7684\u7EDD\u5BF9\u8DEF\u5F84\u3002CLI \u5C06\u5728\u8BE5\u76EE\u5F55\u4E0B\u6267\u884C\u3002"),
+        task: external_exports.string().describe("\u6E05\u6670\u3001\u5B8C\u6574\u7684\u5B50\u4EFB\u52A1\u6307\u4EE4\uFF0C\u5305\u542B\u76EE\u6807\u6587\u4EF6\u8DEF\u5F84\u3001\u4FEE\u6539\u8981\u6C42\u4E0E\u9A8C\u6536\u6807\u51C6\u3002"),
+        workdir: external_exports.string().describe("\u76EE\u6807\u5DE5\u4F5C\u533A\u7684\u7EDD\u5BF9\u8DEF\u5F84\u3002CLI \u5C06\u5728\u8BE5\u76EE\u5F55\u4E0B\u6267\u884C\u3002"),
         model: external_exports.string().optional().describe("\u53EF\u9009\u3002\u6307\u5B9A\u672C\u6B21\u6267\u884C\u4F7F\u7528\u7684\u6A21\u578B\u540D\u79F0\uFF1B\u4E0D\u4F20\u5219\u9ED8\u8BA4\u4F7F\u7528\u63D2\u4EF6\u914D\u7F6E\u6216 CLI \u914D\u7F6E\u7684\u6A21\u578B\u3002"),
-        effort: external_exports.enum([...VALID_EFFORTS]).optional().describe("\u53EF\u9009\u3002\u6307\u5B9A\u672C\u6B21\u6267\u884C\u7684\u63A8\u7406\u7B49\u7EA7\uFF08low/medium/high/xhigh/max\uFF09\uFF1B\u4E0D\u4F20\u5219\u7EE7\u627F\u63D2\u4EF6\u9ED8\u8BA4\u63A8\u7406\u7B49\u7EA7\u6216 CLI \u9ED8\u8BA4\u914D\u7F6E\u3002"),
+        effort: external_exports.string().optional().describe("\u53EF\u9009\u3002\u6307\u5B9A\u672C\u6B21\u6267\u884C\u7684\u63A8\u7406\u7B49\u7EA7\uFF08low/medium/high/xhigh/max\uFF09\uFF1B\u4E0D\u4F20\u5219\u7EE7\u627F\u63D2\u4EF6\u9ED8\u8BA4\u63A8\u7406\u7B49\u7EA7\u6216 CLI \u9ED8\u8BA4\u914D\u7F6E\u3002"),
         resume_session_id: external_exports.string().optional().describe("\u53EF\u9009\u3002\u7528\u4E8E\u8FD4\u5DE5\u7EED\u4F20\uFF1A\u4F20\u5165\u4E0A\u6B21 delegate_to_cli \u8FD4\u56DE\u7684 session_id\uFF0C\u5728\u539F\u4E0A\u4E0B\u6587\u4E2D\u7EE7\u7EED\u4FEE\u6539\u3002"),
-        timeout_ms: external_exports.number().positive().optional().describe("\u53EF\u9009\u3002\u5B50\u8FDB\u7A0B\u603B\u8D85\u65F6\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9ED8\u8BA4\u8BFB\u53D6 worker-env.json \u4E2D\u7684 defaultTimeoutMs\uFF08\u901A\u5E38 300000\uFF09\u3002"),
-        wait_ms: external_exports.number().int().min(0).optional().describe(
+        timeout_ms: external_exports.number().int().optional().describe("\u53EF\u9009\u3002\u5B50\u8FDB\u7A0B\u603B\u8D85\u65F6\u65F6\u95F4\uFF08\u6BEB\u79D2\uFF09\uFF0C\u9ED8\u8BA4\u8BFB\u53D6 worker-env.json \u4E2D\u7684 defaultTimeoutMs\uFF08\u901A\u5E38 300000\uFF09\u3002"),
+        wait_ms: external_exports.number().int().optional().describe(
           "\u53EF\u9009\u3002\u672C\u6B21\u8C03\u7528\u6700\u591A\u7B49\u5F85\u7684\u6BEB\u79D2\u6570\uFF08\u9ED8\u8BA4 60000\uFF0C\u9632\u6B62\u957F\u4EFB\u52A1\u8D85\u8FC7 100 \u79D2\u89E6\u53D1\u65AD\u8FDE\uFF09\u3002\u82E5\u5230\u671F\u4ECD\u672A\u5B8C\u6210\u5C06\u8FD4\u56DE status='running' \u4E0E task_id\uFF0C\u968F\u540E\u8C03\u7528 get_cli_task_status \u7EE7\u7EED\u7B49\u5F85\uFF1B\u4F20 0 \u7ACB\u5373\u5F02\u6B65\u8FD4\u56DE\u3002"
         )
       }
     },
     async ({ task, workdir, model, effort, resume_session_id, timeout_ms, wait_ms }, extra) => {
+      if (!task || !task.trim()) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: "task \u4E0D\u80FD\u4E3A\u7A7A\u3002"
+          })
+        );
+      }
+      if (!workdir || !workdir.trim()) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: "workdir \u4E0D\u80FD\u4E3A\u7A7A\uFF0C\u5FC5\u987B\u63D0\u4F9B\u76EE\u6807\u5DE5\u4F5C\u533A\u7684\u7EDD\u5BF9\u8DEF\u5F84\u3002"
+          })
+        );
+      }
+      const normalizedEffort = typeof effort === "string" ? effort.trim().toLowerCase() : "";
+      if (normalizedEffort && !VALID_EFFORTS.includes(normalizedEffort)) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: `effort \u4EC5\u652F\u6301 ${VALID_EFFORTS.join(" / ")}\uFF0C\u5F53\u524D\u6536\u5230: ${effort}`
+          })
+        );
+      }
+      if (timeout_ms !== void 0 && timeout_ms < 1) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: `timeout_ms \u5FC5\u987B >= 1\uFF0C\u5F53\u524D\u6536\u5230: ${timeout_ms}`
+          })
+        );
+      }
+      if (wait_ms !== void 0 && wait_ms < 0) {
+        return toTextResult(
+          buildErrorResult({
+            model,
+            effort,
+            error: `wait_ms \u5FC5\u987B >= 0\uFF0C\u5F53\u524D\u6536\u5230: ${wait_ms}`
+          })
+        );
+      }
       if (!path4.isAbsolute(workdir)) {
         return toTextResult(
           buildErrorResult({

@@ -522,6 +522,11 @@ test("MCP server stdio integration: lists tools, runs delegate_to_cli, emits log
     const listed = await client.listTools();
     const names = listed.tools.map((t) => t.name).sort();
     assert.deepEqual(names, ["abort_cli_task", "delegate_to_cli", "get_cli_task_status"]);
+    const delegateTool = listed.tools.find((t) => t.name === "delegate_to_cli");
+    const serializedSchema = JSON.stringify(delegateTool.inputSchema);
+    assert.equal(serializedSchema.includes("exclusiveMinimum"), false);
+    assert.equal(serializedSchema.includes("minLength"), false);
+    assert.equal(serializedSchema.includes('"enum"'), false);
 
     const callResult = await client.callTool({
       name: "delegate_to_cli",
@@ -1006,6 +1011,53 @@ test("runner.js & bundled dist/index.mjs: passes --settings magpie-settings.json
     if (prevBaseUrl !== undefined) {
       process.env.GOOGLE_GEMINI_BASE_URL = prevBaseUrl;
     }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("runner.js: writes temp prompt file for long task (>24k chars), passes its path in -p, and cleans up afterwards", async () => {
+  const tempDir = makeTempDir("agy-long-prompt-");
+  try {
+    const mockPromptFileReader = writeMockScript(
+      tempDir,
+      "mock-prompt-file.mjs",
+      `
+      import fs from "node:fs";
+      const args = process.argv.slice(2);
+      const pIdx = args.indexOf("-p");
+      const promptArg = pIdx >= 0 ? args[pIdx + 1] : "";
+      const match = promptArg.match(/(\\S+\\.prompt-task_[^\\s]+\\.md)/);
+      const promptFile = match ? match[1] : "";
+      const fileContent = promptFile && fs.existsSync(promptFile) ? fs.readFileSync(promptFile, "utf8") : "";
+      console.log(JSON.stringify({
+        event: "result",
+        result: {
+          conversation_id: "conv_long_prompt",
+          status: "SUCCESS",
+          response: JSON.stringify({
+            promptFile,
+            contentLength: fileContent.length,
+            hasTailMarker: fileContent.endsWith("LONG_TAIL_MARKER")
+          })
+        }
+      }));
+      `
+    );
+
+    const longTask = `${"X".repeat(25000)}LONG_TAIL_MARKER`;
+    const res = await runCliTask({
+      task: longTask,
+      workdir: tempDir,
+      config: makeBaseConfig(mockPromptFileReader),
+    });
+
+    assert.equal(res.status, "success");
+    const info = JSON.parse(res.summary);
+    assert.ok(info.promptFile.includes(`${path.sep}.agents${path.sep}.prompt-${res.task_id}.md`));
+    assert.equal(info.contentLength, longTask.length);
+    assert.equal(info.hasTailMarker, true);
+    assert.equal(fs.existsSync(info.promptFile), false);
+  } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });

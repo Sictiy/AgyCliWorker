@@ -18,8 +18,8 @@ description: >-
 ## 2. 派活规范
 
 1. **必填参数清晰完整**：
-   - `workdir`：必须传入目标工作区的绝对路径（例如 `D:\WorkSpaceLocal\MyProject`）。
-   - `task`：必须自包含，明确列出目标文件路径、修改要求、约束条件与验收标准；不要假设 Worker 能看到当前主对话历史。
+   - `workdir`：每次调用 `delegate_to_cli` 均**必须传入**目标工作区的绝对路径（例如 `D:\WorkSpaceLocal\MyProject`）。
+   - `task`：必须自包含，明确列出目标文件路径、修改要求、约束条件与验收标准；对于大篇幅文稿、长文档评审等场景，请把文件路径写进 `task` 让 `agy` 自行读取，不要把数万字全文直接贴入参数。
 2. **严格串行派发与长任务分段等待**：
    - 同一工作区内必须**串行**调用 `delegate_to_cli`——等待上一个任务真正完成后再发起下一个任务，避免并发改写同一份代码造成冲突。
    - 为避免长任务超过 100 秒触发断连，`delegate_to_cli` 默认单次最多等待 `60000ms`（可通过 `wait_ms` 调整）。若返回 `status: "running"`，说明 `agy` CLI 仍在后台正常执行；此时**必须持续调用 `get_cli_task_status`**（传入 `task_id`）分段等待直至返回最终状态（`success` / `error` / `timeout` / `aborted`），不要重复调用 `delegate_to_cli` 重派任务。
@@ -29,7 +29,7 @@ description: >-
 
 ## 3. 模型与推理等级选择策略
 
-- **常规任务**：不传 `model` 与 `effort` 参数，默认继承插件配置（`AGY_WORKER_DEFAULT_MODEL` / `AGY_WORKER_DEFAULT_EFFORT`）或 `agy` CLI 自身默认配置。
+- **常规任务**：不传 `model` 与 `effort` 参数，默认继承插件配置（`AGY_WORKER_DEFAULT_MODEL` / `AGY_WORKER_DEFAULT_EFFORT`）或 `agy` CLI 自身默认配置。使用 Magpie 托管配置时，不要手写无前缀的短模型名（必须使用完整的 `magpie/...` 名称，或直接省略 `model` 继承插件默认值）。
 - **按难度动态覆盖**：仅当任务明显偏简单（如格式化、简单单测补全）或明显偏复杂（如跨多文件核心逻辑重构）时，才主动传入 `model` 或 `effort`（可选 `low` / `medium` / `high` / `xhigh` / `max`）参数进行覆盖。
 
 ## 4. 验收与返工续传
